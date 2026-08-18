@@ -14,30 +14,64 @@ import (
 
 // app wires the store, operator config and per-tenant billing state.
 type app struct {
-	db      *gorm.DB
-	cfg     *Config
-	adminKey string
-	mu      sync.Mutex // serializes balance mutations
+	db          *gorm.DB
+	cfg         *Config
+	adminKey    string
+	corsOrigins []string // allowed browser origins (comma list via GATEWAY_CORS_ORIGINS)
+	mu          sync.Mutex // serializes balance mutations
 }
 
 // ---------------------------------------------------------------------------
-// Auth
+// Auth (x-api-key header on every request)
 // ---------------------------------------------------------------------------
 
-// tenantFor authenticates a bearer key and returns the tenant.
+// tenantFor authenticates a per-tenant x-api-key and returns the tenant.
 func (a *app) tenantFor(r *http.Request) (*Tenant, error) {
-	h := r.Header.Get("Authorization")
-	if !strings.HasPrefix(h, "Bearer ") {
+	key := r.Header.Get("X-API-Key")
+	if key == "" {
 		return nil, errUnauthorized
 	}
 	var t Tenant
-	if err := a.db.Where("key = ?", strings.TrimPrefix(h, "Bearer ")).First(&t).Error; err != nil {
+	if err := a.db.Where("key = ?", key).First(&t).Error; err != nil {
 		return nil, errUnauthorized
 	}
 	if !t.Enabled {
 		return nil, errForbidden
 	}
 	return &t, nil
+}
+
+// cors wraps every route: only browsers from allowed origins may call the
+// gateway. Server-to-server calls (the DMS backend) have no Origin header and
+// pass through untouched.
+func (a *app) cors(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origin := r.Header.Get("Origin")
+		if origin != "" {
+			if !slicesContains(a.corsOrigins, origin) {
+				writeErr(w, http.StatusForbidden, "origin not allowed")
+				return
+			}
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Vary", "Origin")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-API-Key")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		}
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func slicesContains(list []string, v string) bool {
+	for _, s := range list {
+		if s == v {
+			return true
+		}
+	}
+	return false
 }
 
 var (
@@ -340,9 +374,9 @@ func (a *app) handleTenant(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleTopup is the vendor-side balance replenishment (guarded by the admin
-// key; the future cloud console calls this).
+// key sent as X-API-Key; the future cloud console calls this).
 func (a *app) handleTopup(w http.ResponseWriter, r *http.Request) {
-	if !strings.EqualFold(r.Header.Get("Authorization"), "Bearer "+a.adminKey) {
+	if !strings.EqualFold(r.Header.Get("X-API-Key"), a.adminKey) {
 		writeErr(w, http.StatusUnauthorized, "invalid admin key")
 		return
 	}
@@ -380,7 +414,7 @@ func (a *app) providerFor(id string) (provider, bool) {
 	return nil, false
 }
 
-func (a *app) routes() *http.ServeMux {
+func (a *app) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/chat/completions", a.handleChat)
 	mux.HandleFunc("POST /v1/embeddings", a.handleEmbed)
@@ -390,7 +424,7 @@ func (a *app) routes() *http.ServeMux {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
-	return mux
+	return a.cors(mux)
 }
 
 // meterGuard is unused until streaming mid-call checks land; kept as a signal

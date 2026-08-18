@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
@@ -42,13 +43,29 @@ func main() {
 		log.Fatal("GATEWAY_ADMIN_KEY is required")
 	}
 
-	a := &app{db: db, cfg: cfg, adminKey: adminKey}
+	a := &app{
+		db:          db,
+		cfg:         cfg,
+		adminKey:    adminKey,
+		corsOrigins: splitCSV(getenv("GATEWAY_CORS_ORIGINS", "")),
+	}
 	port := getenv("PORT", "8091")
 	addr := ":" + port
 	log.Printf("ai-gateway listening on %s (db %s, %d models)", addr, dbPath, len(cfg.Models))
 	if err := http.ListenAndServe(addr, a.routes()); err != nil {
 		log.Fatal(err)
 	}
+}
+
+// splitCSV splits a comma-separated list, trimming whitespace and empties.
+func splitCSV(s string) []string {
+	var out []string
+	for _, part := range strings.Split(s, ",") {
+		if v := strings.TrimSpace(part); v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 // seed provisions a default tenant so a fresh deployment works out of the box.

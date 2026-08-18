@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"os"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 )
@@ -68,6 +69,11 @@ func (c *Config) providerBaseURL(provider string) string {
 	p, ok := c.Providers[provider]
 	if !ok {
 		return ""
+	}
+	// Env override wins: e.g. OLLAMA_BASE_URL=http://host.docker.internal:11434
+	// lets a dockerized gateway reach the host's Ollama without shared networks.
+	if v := os.Getenv(strings.ToUpper(provider) + "_BASE_URL"); v != "" {
+		return v
 	}
 	return p.BaseURL
 }

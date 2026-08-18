@@ -1,0 +1,45 @@
+# Smart DMS AI gateway — standalone compose file.
+#
+# The gateway is the vendor-owned AI control plane and lives in its OWN git
+# repo. It does NOT share docker networks with the app stack: the DMS talks to
+# it over HTTP (host) with an X-API-Key header per request, and the gateway
+# reaches its model backend(s) over the host too (OLLAMA_BASE_URL).
+#
+# Build + run from THIS repo (not the DMS stack): `make up` / `make build`.
+
+services:
+  ai-gateway:
+    build: .
+    image: smart-dms-ai-gateway:latest
+    container_name: smart-dms-ai-gateway
+    # Loopback-only: the DMS backend reaches the gateway via
+    # host.docker.internal:8091 (host-gateway), and vendor ops use the host.
+    ports:
+      - "127.0.0.1:${GATEWAY_PORT:-8091}:8091"
+    environment:
+      - PORT=8091
+      - GATEWAY_ADMIN_KEY=${GATEWAY_ADMIN_KEY:?set GATEWAY_ADMIN_KEY in .env}
+      - GATEWAY_DEFAULT_TENANT_KEY=${GATEWAY_DEFAULT_TENANT_KEY:?set GATEWAY_DEFAULT_TENANT_KEY in .env}
+      - GATEWAY_DEFAULT_TENANT_BALANCE_MICRO=${GATEWAY_DEFAULT_TENANT_BALANCE_MICRO:-10000000}
+      # Comma-separated browser origins allowed to call the gateway. Empty =
+      # server-to-server only (browser requests without a matching origin are
+      # rejected). The DMS backend sends no Origin, so it always passes.
+      - GATEWAY_CORS_ORIGINS=${GATEWAY_CORS_ORIGINS:-}
+      # Reach the host's Ollama (the app stack publishes 127.0.0.1:11434).
+      # host.docker.internal resolves to the host loopback via extra_hosts.
+      - OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      # Optional cloud provider keys the gateway routes to (see config.yaml).
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - gateway-data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "-", "http://localhost:8091/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+volumes:
+  gateway-data:

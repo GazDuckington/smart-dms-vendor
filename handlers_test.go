@@ -42,7 +42,7 @@ func doJSON(t *testing.T, h http.Handler, method, path, key string, body any) *h
 	}
 	req := httptest.NewRequest(method, path, bytes.NewReader(b))
 	if key != "" {
-		req.Header.Set("Authorization", "Bearer "+key)
+		req.Header.Set("X-API-Key", key)
 	}
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, req)
@@ -217,5 +217,59 @@ func TestTopup(t *testing.T) {
 		"key": tenant.Key, "amount_micro": 1,
 	}); w.Code != http.StatusUnauthorized {
 		t.Fatalf("bad admin key status = %d", w.Code)
+	}
+}
+
+func TestCORS(t *testing.T) {
+	a, tenant := testApp(t, nil)
+	a.corsOrigins = []string{"http://app.local"}
+
+	// Allowed origin gets CORS headers.
+	req := httptest.NewRequest(http.MethodGet, "/api/tenant", nil)
+	req.Header.Set("Origin", "http://app.local")
+	req.Header.Set("X-API-Key", tenant.Key)
+	w := httptest.NewRecorder()
+	a.routes().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("allowed origin status = %d", w.Code)
+	}
+	if w.Header().Get("Access-Control-Allow-Origin") != "http://app.local" {
+		t.Fatalf("allow-origin = %q", w.Header().Get("Access-Control-Allow-Origin"))
+	}
+
+	// Disallowed origin is rejected.
+	req = httptest.NewRequest(http.MethodGet, "/api/tenant", nil)
+	req.Header.Set("Origin", "http://evil.local")
+	req.Header.Set("X-API-Key", tenant.Key)
+	w = httptest.NewRecorder()
+	a.routes().ServeHTTP(w, req)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("disallowed origin status = %d", w.Code)
+	}
+
+	// Server-to-server (no Origin) always passes, with a valid x-api-key.
+	req = httptest.NewRequest(http.MethodGet, "/api/tenant", nil)
+	req.Header.Set("X-API-Key", tenant.Key)
+	w = httptest.NewRecorder()
+	a.routes().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("no-origin status = %d", w.Code)
+	}
+}
+
+func TestAuthViaXAPIKey(t *testing.T) {
+	a, tenant := testApp(t, nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/tenant", nil)
+	req.Header.Set("X-API-Key", tenant.Key)
+	w := httptest.NewRecorder()
+	a.routes().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("x-api-key status = %d", w.Code)
+	}
+	req = httptest.NewRequest(http.MethodGet, "/api/tenant", nil)
+	w = httptest.NewRecorder()
+	a.routes().ServeHTTP(w, req)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("missing key status = %d", w.Code)
 	}
 }
