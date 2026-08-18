@@ -1,0 +1,50 @@
+# ai-gateway operator configuration — VENDOR-OWNED. This is the single place
+# models, providers, prompt templates and pricing live. Self-hosted DMS
+# instances never read or edit this file; they only talk to the gateway API.
+#
+# Providers: backends the gateway routes to (the vendor's keys/compute).
+#   - ollama: local/dev compute (this stack).
+#   - openai: OpenAI-compatible cloud endpoint; api_key_env names the env var
+#     holding the vendor's key (e.g. OPENAI_API_KEY).
+#
+# Prices are per 1M tokens in micro-USD (1_000_000 = $1.00). 0 = free model.
+
+providers:
+  ollama:
+    base_url: http://ollama:11434
+  openai:
+    base_url: https://api.openai.com/v1
+    api_key_env: OPENAI_API_KEY
+
+models:
+  - id: qwen2.5:3b
+    kind: chat
+    provider: ollama
+    price_per_1m_input_micro: 0
+    price_per_1m_output_micro: 0
+  - id: nomic-embed-text
+    kind: embed
+    provider: ollama
+    price_per_1m_input_micro: 0
+  # Example cloud model (uncomment + set OPENAI_API_KEY to enable):
+  # - id: gpt-4o-mini
+  #   kind: chat
+  #   provider: openai
+  #   price_per_1m_input_micro: 150000
+  #   price_per_1m_output_micro: 600000
+
+prompts:
+  rag_chat:
+    system: |
+      You are the Smart DMS assistant. Answer using the provided document
+      context when available; be concise and cite the source document when you
+      do. Never invent citations.
+  document_summary:
+    system: |
+      You are a document summarizer. Produce a clear, structured summary of the
+      document text provided by the user. Keep it in the same language as the
+      document. Return plain text only.
+  editor_chat:
+    system: |
+      You are a helpful assistant inside an office document editor. Answer
+      briefly and helpfully based on the editor selection or question.

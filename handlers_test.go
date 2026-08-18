@@ -1,0 +1,221 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/glebarez/sqlite"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
+)
+
+func testApp(t *testing.T, models []ModelConfig) (*app, *Tenant) {
+	t.Helper()
+	dsn := "file:" + t.Name() + "?mode=memory&cache=shared"
+	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AutoMigrate(&Tenant{}, &UsageRecord{}); err != nil {
+		t.Fatal(err)
+	}
+	tenant := Tenant{Name: "Test", Key: "tenant-key-1", Balance: 10_000_000, Enabled: true}
+	if err := db.Create(&tenant).Error; err != nil {
+		t.Fatal(err)
+	}
+	cfg := &Config{Providers: map[string]ProviderConfig{}, Models: models, Prompts: map[string]PromptTemplate{
+		"rag_chat": {System: "You are Smart DMS."},
+	}}
+	return &app{db: db, cfg: cfg, adminKey: "admin-key"}, &tenant
+}
+
+func doJSON(t *testing.T, h http.Handler, method, path, key string, body any) *httptest.ResponseRecorder {
+	t.Helper()
+	var b []byte
+	if body != nil {
+		b, _ = json.Marshal(body)
+	}
+	req := httptest.NewRequest(method, path, bytes.NewReader(b))
+	if key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	return w
+}
+
+// fakeOpenAI is an OpenAI-compatible chat + embeddings endpoint with usage.
+func fakeOpenAI(t *testing.T) *httptest.Server {
+	t.Helper()
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/chat/completions":
+			var in map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			msgs, _ := in["messages"].([]any)
+			content := "fake reply"
+			if len(msgs) > 0 {
+				if m, ok := msgs[0].(map[string]any); ok {
+					content = m["role"].(string) + ":" + m["content"].(string)
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": content}}},
+				"usage":   map[string]any{"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/embeddings":
+			var in struct {
+				Input any `json:"input"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			n := 1
+			if arr, ok := in.Input.([]any); ok {
+				n = len(arr)
+			}
+			data := make([]map[string]any, n)
+			for i := 0; i < n; i++ {
+				data[i] = map[string]any{"object": "embedding", "index": i, "embedding": []float32{0.1, 0.2}}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data":  data,
+				"usage": map[string]any{"prompt_tokens": 10 * n, "total_tokens": 10 * n},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(s.Close)
+	return s
+}
+
+func TestChatMetersAndPrices(t *testing.T) {
+	srv := fakeOpenAI(t)
+	a, tenant := testApp(t, []ModelConfig{
+		{ID: "gpt-mini", Kind: "chat", Provider: "openai", Price1MInMicro: 150000, Price1MOutMicro: 600000},
+	})
+	a.cfg.Providers["openai"] = ProviderConfig{BaseURL: srv.URL, APIKeyEnv: "X"}
+	w := doJSON(t, a.routes(), "POST", "/v1/chat/completions", tenant.Key, map[string]any{
+		"model": "gpt-mini", "task": "rag_chat",
+		"messages": []map[string]string{{"role": "user", "content": "hi"}},
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d body=%s", w.Code, w.Body.String())
+	}
+	// 10 input * 0.15 + 5 output * 0.60 = 1.5 + 3.0 = 4.5 micro
+	var resp map[string]any
+	_ = json.Unmarshal(w.Body.Bytes(), &resp)
+	choices := resp["choices"].([]any)
+	msg := choices[0].(map[string]any)["message"].(map[string]any)
+	// The gateway must have injected the vendor prompt template.
+	if got := msg["content"].(string); got != "system:You are Smart DMS." {
+		t.Fatalf("content = %q, want prompt-injected reply", got)
+	}
+	var cur Tenant
+	a.db.First(&cur, tenant.ID)
+	want := int64(10_000_000 - 4)
+	if cur.Balance != want {
+		t.Fatalf("balance = %d, want %d", cur.Balance, want)
+	}
+	var recs []UsageRecord
+	a.db.Find(&recs)
+	if len(recs) != 1 || recs[0].InputTokens != 10 || recs[0].OutputTokens != 5 || recs[0].CostMicro != 4 {
+		t.Fatalf("ledger = %+v", recs)
+	}
+}
+
+func TestEmbedMetersInput(t *testing.T) {
+	srv := fakeOpenAI(t)
+	a, tenant := testApp(t, []ModelConfig{
+		{ID: "emb", Kind: "embed", Provider: "openai", Price1MInMicro: 100000},
+	})
+	a.cfg.Providers["openai"] = ProviderConfig{BaseURL: srv.URL, APIKeyEnv: "X"}
+	w := doJSON(t, a.routes(), "POST", "/v1/embeddings", tenant.Key, map[string]any{
+		"model": "emb", "input": []string{"a", "b", "c"},
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d body=%s", w.Code, w.Body.String())
+	}
+	var cur Tenant
+	a.db.First(&cur, tenant.ID)
+	// 3 inputs * 10 tokens * 0.10 = 3 micro
+	want := int64(10_000_000 - 3)
+	if cur.Balance != want {
+		t.Fatalf("balance = %d, want %d", cur.Balance, want)
+	}
+}
+
+func TestAuthAndBalanceEnforcement(t *testing.T) {
+	srv := fakeOpenAI(t)
+	a, tenant := testApp(t, []ModelConfig{
+		{ID: "gpt-mini", Kind: "chat", Provider: "openai"},
+	})
+	a.cfg.Providers["openai"] = ProviderConfig{BaseURL: srv.URL, APIKeyEnv: "X"}
+
+	if w := doJSON(t, a.routes(), "GET", "/v1/models", "wrong-key", nil); w.Code != http.StatusUnauthorized {
+		t.Fatalf("bad key status = %d", w.Code)
+	}
+	a.db.Model(&Tenant{}).Where("id = ?", tenant.ID).UpdateColumn("balance", 0)
+	w := doJSON(t, a.routes(), "POST", "/v1/chat/completions", tenant.Key, map[string]any{
+		"model": "gpt-mini", "messages": []map[string]string{{"role": "user", "content": "hi"}},
+	})
+	if w.Code != http.StatusPaymentRequired {
+		t.Fatalf("zero-balance status = %d, want 402", w.Code)
+	}
+}
+
+func TestModelsAndTenant(t *testing.T) {
+	a, tenant := testApp(t, []ModelConfig{
+		{ID: "c1", Kind: "chat", Provider: "openai", Price1MInMicro: 100},
+		{ID: "e1", Kind: "embed", Provider: "openai"},
+	})
+	w := doJSON(t, a.routes(), "GET", "/v1/models", tenant.Key, nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("models status = %d", w.Code)
+	}
+	var body struct {
+		Data []struct {
+			ID   string `json:"id"`
+			Kind string `json:"kind"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &body)
+	if len(body.Data) != 2 || body.Data[0].ID != "c1" || body.Data[0].Kind != "chat" {
+		t.Fatalf("models = %+v", body.Data)
+	}
+	w = doJSON(t, a.routes(), "GET", "/api/tenant", tenant.Key, nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("tenant status = %d", w.Code)
+	}
+	var tv struct {
+		Balance int64 `json:"balance_micro"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &tv)
+	if tv.Balance != 10_000_000 {
+		t.Fatalf("tenant balance = %d", tv.Balance)
+	}
+}
+
+func TestTopup(t *testing.T) {
+	a, tenant := testApp(t, nil)
+	w := doJSON(t, a.routes(), "POST", "/api/admin/topup", "admin-key", map[string]any{
+		"key": tenant.Key, "amount_micro": 5_000_000,
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("topup status = %d body=%s", w.Code, w.Body.String())
+	}
+	var cur Tenant
+	a.db.First(&cur, tenant.ID)
+	if cur.Balance != 15_000_000 {
+		t.Fatalf("balance = %d, want 15000000", cur.Balance)
+	}
+	if w := doJSON(t, a.routes(), "POST", "/api/admin/topup", "bad-admin", map[string]any{
+		"key": tenant.Key, "amount_micro": 1,
+	}); w.Code != http.StatusUnauthorized {
+		t.Fatalf("bad admin key status = %d", w.Code)
+	}
+}

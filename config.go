@@ -1,0 +1,101 @@
+package main
+
+import (
+	"errors"
+	"os"
+
+	"gopkg.in/yaml.v3"
+)
+
+// ProviderConfig points at a model backend the gateway routes to. The gateway
+// OWNS these: self-hosted clients never see them.
+type ProviderConfig struct {
+	BaseURL   string `yaml:"base_url"`
+	APIKeyEnv string `yaml:"api_key_env"` // env var holding the provider key
+}
+
+// ModelConfig is one billable model. Kind is "chat" or "embed". Prices are
+// per 1M tokens in micro-USD (so $2/1M input = 2000000).
+type ModelConfig struct {
+	ID              string `yaml:"id"`
+	Kind            string `yaml:"kind"`
+	Provider        string `yaml:"provider"`
+	Price1MInMicro  int64  `yaml:"price_per_1m_input_micro"`
+	Price1MOutMicro int64  `yaml:"price_per_1m_output_micro"`
+}
+
+// PromptTemplate is vendor-owned instruction text injected for a task. The
+// DMS references tasks by id; the exact wording is never client-controlled.
+type PromptTemplate struct {
+	System string `yaml:"system"`
+}
+
+// Config is the operator-owned gateway configuration (mounted read-only).
+type Config struct {
+	Providers map[string]ProviderConfig `yaml:"providers"`
+	Models    []ModelConfig             `yaml:"models"`
+	Prompts   map[string]PromptTemplate `yaml:"prompts"`
+}
+
+func loadGatewayConfig(path string) (*Config, error) {
+	if path == "" {
+		return nil, errors.New("GATEWAY_CONFIG_PATH is required")
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var cfg Config
+	if err := yaml.Unmarshal(b, &cfg); err != nil {
+		return nil, err
+	}
+	if len(cfg.Models) == 0 {
+		return nil, errors.New("config: no models defined")
+	}
+	return &cfg, nil
+}
+
+// providerAPIKey resolves a provider's credential from its env var name.
+func (c *Config) providerAPIKey(provider string) string {
+	p, ok := c.Providers[provider]
+	if !ok {
+		return ""
+	}
+	return os.Getenv(p.APIKeyEnv)
+}
+
+func (c *Config) providerBaseURL(provider string) string {
+	p, ok := c.Providers[provider]
+	if !ok {
+		return ""
+	}
+	return p.BaseURL
+}
+
+func (c *Config) model(id string) *ModelConfig {
+	for i := range c.Models {
+		if c.Models[i].ID == id {
+			return &c.Models[i]
+		}
+	}
+	return nil
+}
+
+func (c *Config) chatModels() []ModelConfig {
+	var out []ModelConfig
+	for _, m := range c.Models {
+		if m.Kind == "chat" {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func (c *Config) embedModel() *ModelConfig {
+	for i := range c.Models {
+		if c.Models[i].Kind == "embed" {
+			return &c.Models[i]
+		}
+	}
+	return nil
+}

@@ -1,0 +1,78 @@
+package main
+
+import (
+	"log"
+	"net/http"
+	"os"
+	"strconv"
+
+	"github.com/glebarez/sqlite"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
+)
+
+func getenv(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
+}
+
+func main() {
+	cfgPath := os.Getenv("GATEWAY_CONFIG_PATH")
+	cfg, err := loadGatewayConfig(cfgPath)
+	if err != nil {
+		log.Fatalf("load gateway config: %v", err)
+	}
+
+	dbPath := getenv("GATEWAY_DB_PATH", "/data/gateway.db")
+	db, err := gorm.Open(sqlite.Open(dbPath), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Warn),
+	})
+	if err != nil {
+		log.Fatalf("open gateway db: %v", err)
+	}
+	if err := db.AutoMigrate(&Tenant{}, &UsageRecord{}); err != nil {
+		log.Fatalf("migrate gateway db: %v", err)
+	}
+	seed(db)
+
+	adminKey := os.Getenv("GATEWAY_ADMIN_KEY")
+	if adminKey == "" {
+		log.Fatal("GATEWAY_ADMIN_KEY is required")
+	}
+
+	a := &app{db: db, cfg: cfg, adminKey: adminKey}
+	port := getenv("PORT", "8091")
+	addr := ":" + port
+	log.Printf("ai-gateway listening on %s (db %s, %d models)", addr, dbPath, len(cfg.Models))
+	if err := http.ListenAndServe(addr, a.routes()); err != nil {
+		log.Fatal(err)
+	}
+}
+
+// seed provisions a default tenant so a fresh deployment works out of the box.
+// The key/initial balance come from env (provisioned per-customer in the real
+// cloud console; env is the dev/self-managed equivalent).
+func seed(db *gorm.DB) {
+	var count int64
+	db.Model(&Tenant{}).Count(&count)
+	if count > 0 {
+		return
+	}
+	key := os.Getenv("GATEWAY_DEFAULT_TENANT_KEY")
+	if key == "" {
+		log.Fatal("GATEWAY_DEFAULT_TENANT_KEY is required (seed tenant)")
+	}
+	balance := int64(10_000_000) // $10 default
+	if v := os.Getenv("GATEWAY_DEFAULT_TENANT_BALANCE_MICRO"); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+			balance = n
+		}
+	}
+	t := Tenant{Name: "Default", Key: key, Balance: balance, Enabled: true}
+	if err := db.Create(&t).Error; err != nil {
+		log.Fatalf("seed tenant: %v", err)
+	}
+	log.Printf("seeded default tenant key=%q balance=%d micro", key, balance)
+}
