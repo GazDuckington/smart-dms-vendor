@@ -266,3 +266,13 @@ func estimateTokens(texts ...string) int64 {
 	}
 	return int64(n)
 }
+
+// estimateMsgTokens approximates a chat request's input tokens before the call
+// so the monthly allotment gate can run up front (chars/4 + one per message).
+func estimateMsgTokens(msgs []chatMessage) int64 {
+	var n int
+	for _, m := range msgs {
+		n += len(m.Role) + len(m.Content)
+	}
+	return int64(n/4 + len(msgs))
+}

@@ -33,8 +33,13 @@ func main() {
 	if err != nil {
 		log.Fatalf("open gateway db: %v", err)
 	}
-	if err := db.AutoMigrate(&Tenant{}, &UsageRecord{}); err != nil {
-		log.Fatalf("migrate gateway db: %v", err)
+	// The schema is owned by golang-migrate (see migrations/ + `make migrate-up`
+	// in this repo). Refuse to boot on an unmigrated DB instead of silently
+	// AutoMigrating, so the operator keeps control of the DDL.
+	if !db.Migrator().HasTable(&Subscription{}) ||
+		!db.Migrator().HasTable(&Tenant{}) ||
+		!db.Migrator().HasTable(&UsageRecord{}) {
+		log.Fatal("gateway database schema missing — run `make migrate-up` in the smart-dms-ai-gateway repo first")
 	}
 	seed(db)
 
@@ -68,10 +73,21 @@ func splitCSV(s string) []string {
 	return out
 }
 
-// seed provisions a default tenant so a fresh deployment works out of the box.
-// The key/initial balance come from env (provisioned per-customer in the real
-// cloud console; env is the dev/self-managed equivalent).
+// seed provisions a default subscription class + tenant so a fresh deployment
+// works out of the box. The key/initial balance come from env (provisioned per-
+// customer in the real cloud console; env is the dev/self-managed equivalent).
 func seed(db *gorm.DB) {
+	var subs []Subscription
+	db.Find(&subs)
+	if len(subs) == 0 {
+		s := Subscription{Name: "Starter", MonthlyInputTokens: 0, MonthlyOutputTokens: 0}
+		if err := db.Create(&s).Error; err != nil {
+			log.Fatalf("seed subscription: %v", err)
+		}
+		subs = append(subs, s)
+		log.Printf("seeded default subscription class %q (unlimited tokens)", s.Name)
+	}
+
 	var count int64
 	db.Model(&Tenant{}).Count(&count)
 	if count > 0 {
@@ -87,7 +103,7 @@ func seed(db *gorm.DB) {
 			balance = n
 		}
 	}
-	t := Tenant{Name: "Default", Key: key, Balance: balance, Enabled: true}
+	t := Tenant{Name: "Default", Key: key, Balance: balance, Enabled: true, SubscriptionID: &subs[0].ID}
 	if err := db.Create(&t).Error; err != nil {
 		log.Fatalf("seed tenant: %v", err)
 	}

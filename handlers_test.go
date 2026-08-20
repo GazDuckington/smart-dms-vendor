@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 
 	"github.com/glebarez/sqlite"
@@ -21,10 +22,14 @@ func testApp(t *testing.T, models []ModelConfig) (*app, *Tenant) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.AutoMigrate(&Tenant{}, &UsageRecord{}); err != nil {
+	if err := db.AutoMigrate(&Subscription{}, &Tenant{}, &UsageRecord{}); err != nil {
 		t.Fatal(err)
 	}
-	tenant := Tenant{Name: "Test", Key: "tenant-key-1", Balance: 10_000_000, Enabled: true}
+	sub := Subscription{Name: "Test Plan", MonthlyInputTokens: 1000, MonthlyOutputTokens: 500}
+	if err := db.Create(&sub).Error; err != nil {
+		t.Fatal(err)
+	}
+	tenant := Tenant{Name: "Test", Key: "tenant-key-1", Balance: 10_000_000, Enabled: true, SubscriptionID: &sub.ID}
 	if err := db.Create(&tenant).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -272,4 +277,154 @@ func TestAuthViaXAPIKey(t *testing.T) {
 	if w.Code != http.StatusUnauthorized {
 		t.Fatalf("missing key status = %d", w.Code)
 	}
+}
+
+func TestTenantShowsSubscription(t *testing.T) {
+	a, tenant := testApp(t, nil)
+	w := doJSON(t, a.routes(), "GET", "/api/tenant", tenant.Key, nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("tenant status = %d", w.Code)
+	}
+	var tv struct {
+		Subscription *struct {
+			Name                string `json:"name"`
+			MonthlyInputTokens  int64  `json:"monthly_input_tokens"`
+			MonthlyOutputTokens int64  `json:"monthly_output_tokens"`
+		} `json:"subscription"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &tv)
+	if tv.Subscription == nil || tv.Subscription.Name != "Test Plan" ||
+		tv.Subscription.MonthlyInputTokens != 1000 || tv.Subscription.MonthlyOutputTokens != 500 {
+		t.Fatalf("subscription = %+v", tv.Subscription)
+	}
+}
+
+func TestAllotmentEnforced(t *testing.T) {
+	srv := fakeOpenAI(t)
+	a, tenant := testApp(t, []ModelConfig{
+		{ID: "gpt-mini", Kind: "chat", Provider: "openai"},
+	})
+	a.cfg.Providers["openai"] = ProviderConfig{BaseURL: srv.URL, APIKeyEnv: "X"}
+	// Shrink the class input allotment below any realistic request so the gate fires.
+	a.db.Model(&Subscription{}).Where("id = ?", *tenant.SubscriptionID).
+		UpdateColumn("monthly_input_tokens", 1)
+	w := doJSON(t, a.routes(), "POST", "/v1/chat/completions", tenant.Key, map[string]any{
+		"model": "gpt-mini", "messages": []map[string]string{{"role": "user", "content": "hello world this is longer than one token"}},
+	})
+	if w.Code != http.StatusTooManyRequests {
+		t.Fatalf("allotment status = %d, want 429 (body=%s)", w.Code, w.Body.String())
+	}
+}
+
+func TestAllotmentUnlimited(t *testing.T) {
+	srv := fakeOpenAI(t)
+	a, tenant := testApp(t, []ModelConfig{
+		{ID: "gpt-mini", Kind: "chat", Provider: "openai"},
+	})
+	a.cfg.Providers["openai"] = ProviderConfig{BaseURL: srv.URL, APIKeyEnv: "X"}
+	a.db.Model(&Subscription{}).Where("id = ?", *tenant.SubscriptionID).
+		UpdateColumn("monthly_input_tokens", 0) // unlimited
+	w := doJSON(t, a.routes(), "POST", "/v1/chat/completions", tenant.Key, map[string]any{
+		"model": "gpt-mini", "messages": []map[string]string{{"role": "user", "content": "hi"}},
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("unlimited status = %d, want 200 (body=%s)", w.Code, w.Body.String())
+	}
+}
+
+func TestAdminSubscriptionsCRUD(t *testing.T) {
+	a, _ := testApp(t, nil)
+	routes := a.routes()
+	if w := doJSON(t, routes, "GET", "/api/admin/subscriptions", "bad", nil); w.Code != http.StatusUnauthorized {
+		t.Fatalf("bad admin key status = %d", w.Code)
+	}
+	w := doJSON(t, routes, "POST", "/api/admin/subscriptions", "admin-key", map[string]any{
+		"name": "Pro", "monthly_input_tokens": 1000000, "monthly_output_tokens": 500000,
+	})
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create status = %d body=%s", w.Code, w.Body.String())
+	}
+	var created struct {
+		ID uint `json:"id"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &created)
+	w = doJSON(t, routes, "PUT", "/api/admin/subscriptions/"+itoa(created.ID), "admin-key", map[string]any{
+		"monthly_input_tokens": 2000000,
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("update status = %d body=%s", w.Code, w.Body.String())
+	}
+	w = doJSON(t, routes, "DELETE", "/api/admin/subscriptions/"+itoa(created.ID), "admin-key", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("delete status = %d body=%s", w.Code, w.Body.String())
+	}
+}
+
+func TestAdminTenantsCRUD(t *testing.T) {
+	a, _ := testApp(t, nil)
+	routes := a.routes()
+	w := doJSON(t, routes, "POST", "/api/admin/tenants", "admin-key", map[string]any{
+		"name": "Acme", "key": "acme-key-1", "balance_micro": 5_000_000,
+	})
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create tenant status = %d body=%s", w.Code, w.Body.String())
+	}
+	var created struct {
+		ID uint `json:"id"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &created)
+	w = doJSON(t, routes, "GET", "/api/admin/tenants", "admin-key", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("list status = %d", w.Code)
+	}
+	w = doJSON(t, routes, "POST", "/api/admin/tenants/"+itoa(created.ID)+"/topup", "admin-key", map[string]any{
+		"amount_micro": 2_000_000,
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("topup status = %d body=%s", w.Code, w.Body.String())
+	}
+	var top struct {
+		Balance int64 `json:"balance_micro"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &top)
+	if top.Balance != 7_000_000 {
+		t.Fatalf("balance after topup = %d", top.Balance)
+	}
+	w = doJSON(t, routes, "PUT", "/api/admin/tenants/"+itoa(created.ID), "admin-key", map[string]any{
+		"enabled": false,
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("update tenant status = %d body=%s", w.Code, w.Body.String())
+	}
+}
+
+func TestConsoleServed(t *testing.T) {
+	a, _ := testApp(t, nil)
+	req := httptest.NewRequest(http.MethodGet, "/console", nil)
+	w := httptest.NewRecorder()
+	a.routes().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("console status = %d", w.Code)
+	}
+	if ct := w.Header().Get("Content-Type"); ct != "text/html; charset=utf-8" {
+		t.Fatalf("content-type = %q", ct)
+	}
+}
+
+func TestSameOriginCORS(t *testing.T) {
+	a, tenant := testApp(t, nil)
+	a.corsOrigins = nil // only same-origin allowed
+	req := httptest.NewRequest(http.MethodGet, "/api/tenant", nil)
+	req.Host = "localhost:8091"
+	req.Header.Set("Origin", "http://localhost:8091")
+	req.Header.Set("X-API-Key", tenant.Key)
+	w := httptest.NewRecorder()
+	a.routes().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("same-origin status = %d", w.Code)
+	}
+}
+
+func itoa(n uint) string {
+	return strconv.FormatUint(uint64(n), 10)
 }

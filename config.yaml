@@ -11,9 +11,9 @@
 
 providers:
   ollama:
-    # Host-reachable model backend. No shared docker networks with the app: in
-    # docker this is overridden by OLLAMA_BASE_URL (host.docker.internal); the
-    # value here is the native-run default (the app stack's Ollama on the host).
+    # Local model backend. In docker this is overridden by OLLAMA_BASE_URL
+    # (compose default http://ollama:11434, the project's own container); the
+    # value here is the native `make dev` default (host loopback).
     base_url: http://localhost:11434
   openai:
     base_url: https://api.openai.com/v1

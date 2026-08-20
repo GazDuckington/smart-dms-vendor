@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -43,19 +45,20 @@ func (a *app) tenantFor(r *http.Request) (*Tenant, error) {
 
 // cors wraps every route: only browsers from allowed origins may call the
 // gateway. Server-to-server calls (the DMS backend) have no Origin header and
-// pass through untouched.
+// pass through untouched. Same-origin requests (the gateway's own admin console
+// served from this same host:port) are always allowed.
 func (a *app) cors(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origin := r.Header.Get("Origin")
 		if origin != "" {
-			if !slicesContains(a.corsOrigins, origin) {
+			if !a.originAllowed(r, origin) {
 				writeErr(w, http.StatusForbidden, "origin not allowed")
 				return
 			}
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Vary", "Origin")
 			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-API-Key")
-			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
 		}
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
@@ -63,6 +66,20 @@ func (a *app) cors(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// originAllowed reports whether a browser Origin may call the gateway: either
+// it is on the explicit allow-list (GATEWAY_CORS_ORIGINS) or it is same-origin
+// with the request host (the embedded admin console).
+func (a *app) originAllowed(r *http.Request, origin string) bool {
+	if slicesContains(a.corsOrigins, origin) {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	return u.Host == r.Host
 }
 
 func slicesContains(list []string, v string) bool {
@@ -79,6 +96,52 @@ var (
 	errForbidden    = fmt.Errorf("tenant disabled")
 	errNoBalance    = fmt.Errorf("insufficient balance")
 )
+
+// adminOK reports whether the request carries the vendor admin key
+// (GATEWAY_ADMIN_KEY) as X-API-Key — the credential the superadmin console uses.
+func (a *app) adminOK(r *http.Request) bool {
+	return strings.EqualFold(r.Header.Get("X-API-Key"), a.adminKey)
+}
+
+// monthUsage sums this tenant's token usage since the start of the current
+// UTC month (the allotment window the subscription class dictates).
+func (a *app) monthUsage(t *Tenant) (in, out, cost int64) {
+	monthStart := time.Now().UTC()
+	monthStart = time.Date(monthStart.Year(), monthStart.Month(), 1, 0, 0, 0, 0, time.UTC)
+	a.db.Model(&UsageRecord{}).
+		Select("COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(cost_micro),0)").
+		Where("tenant_id = ? AND created_at >= ?", t.ID, monthStart).
+		Row().Scan(&in, &out, &cost)
+	return
+}
+
+// subscriptionFor loads the tenant's subscription class (nil-safe).
+func (a *app) subscriptionFor(t *Tenant) *Subscription {
+	if t.SubscriptionID == nil {
+		return nil
+	}
+	var s Subscription
+	if err := a.db.First(&s, *t.SubscriptionID).Error; err != nil {
+		return nil
+	}
+	return &s
+}
+
+// checkAllotment returns a monthly-quota error (surfaced as 429) if charging
+// `in` more input tokens would push the tenant past its subscription class's
+// monthly input allotment. Output tokens are not knowable up front, so the
+// input cap is the enforced gate; balance stays the hard cap on spend.
+func (a *app) checkAllotment(t *Tenant, in int64) error {
+	s := a.subscriptionFor(t)
+	if s == nil || s.MonthlyInputTokens <= 0 {
+		return nil
+	}
+	curIn, _, _ := a.monthUsage(t)
+	if curIn+in > s.MonthlyInputTokens {
+		return fmt.Errorf("monthly input token allotment exceeded (%d/%d used)", curIn, s.MonthlyInputTokens)
+	}
+	return nil
+}
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
@@ -159,6 +222,10 @@ func (a *app) handleChat(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(in.Messages) == 0 {
 		writeErr(w, http.StatusBadRequest, "messages are required")
+		return
+	}
+	if err := a.checkAllotment(t, estimateMsgTokens(in.Messages)); err != nil {
+		writeErr(w, http.StatusTooManyRequests, err.Error())
 		return
 	}
 	// Vendor-owned prompt template: always injected as the first system
@@ -297,6 +364,10 @@ func (a *app) handleEmbed(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "input must not be empty")
 		return
 	}
+	if err := a.checkAllotment(t, estimateTokens(inputs...)); err != nil {
+		writeErr(w, http.StatusTooManyRequests, err.Error())
+		return
+	}
 	if a.tenantBalance(t) <= 0 {
 		writeErr(w, http.StatusPaymentRequired, "insufficient balance")
 		return
@@ -355,16 +426,20 @@ func (a *app) handleTenant(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnauthorized, "invalid tenant key")
 		return
 	}
-	monthStart := time.Now().UTC()
-	monthStart = time.Date(monthStart.Year(), monthStart.Month(), 1, 0, 0, 0, 0, time.UTC)
-	var inToks, outToks, cost int64
-	a.db.Model(&UsageRecord{}).
-		Select("COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(cost_micro),0)").
-		Where("tenant_id = ? AND created_at >= ?", t.ID, monthStart).
-		Row().Scan(&inToks, &outToks, &cost)
+	inToks, outToks, cost := a.monthUsage(t)
+	s := a.subscriptionFor(t)
+	var sub *map[string]any
+	if s != nil {
+		sub = &map[string]any{
+			"name":                  s.Name,
+			"monthly_input_tokens":  s.MonthlyInputTokens,
+			"monthly_output_tokens": s.MonthlyOutputTokens,
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"name":          t.Name,
 		"balance_micro": a.tenantBalance(t),
+		"subscription":  sub,
 		"usage_this_month": map[string]any{
 			"input_tokens":  inToks,
 			"output_tokens": outToks,
@@ -374,14 +449,14 @@ func (a *app) handleTenant(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleTopup is the vendor-side balance replenishment (guarded by the admin
-// key sent as X-API-Key; the future cloud console calls this).
+// key sent as X-API-Key; the superadmin console calls this).
 func (a *app) handleTopup(w http.ResponseWriter, r *http.Request) {
-	if !strings.EqualFold(r.Header.Get("X-API-Key"), a.adminKey) {
+	if !a.adminOK(r) {
 		writeErr(w, http.StatusUnauthorized, "invalid admin key")
 		return
 	}
 	var in struct {
-		Key        string `json:"key"`
+		Key         string `json:"key"`
 		AmountMicro int64  `json:"amount_micro"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
@@ -397,10 +472,330 @@ func (a *app) handleTopup(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "tenant not found")
 		return
 	}
+	a.addBalance(&t, in.AmountMicro)
+	writeJSON(w, http.StatusOK, map[string]any{"balance_micro": a.tenantBalance(&t)})
+}
+
+// addBalance atomically adds micro to a tenant's balance.
+func (a *app) addBalance(t *Tenant, delta int64) {
 	a.mu.Lock()
+	defer a.mu.Unlock()
 	a.db.Model(&Tenant{}).Where("id = ?", t.ID).
-		UpdateColumn("balance", gorm.Expr("balance + ?", in.AmountMicro))
-	a.mu.Unlock()
+		UpdateColumn("balance", gorm.Expr("balance + ?", delta))
+}
+
+// ---------------------------------------------------------------------------
+// Admin API — superadmin console (GATEWAY_ADMIN_KEY as X-API-Key). This is the
+// vendor-facing surface the DMS app admin never sees: dictating subscription
+// classes and each tenant's monthly token allotment, provisioning tenants and
+// topping up prepaid balance.
+// ---------------------------------------------------------------------------
+
+// requireAdmin gates an admin endpoint.
+func (a *app) requireAdmin(w http.ResponseWriter, r *http.Request) bool {
+	if a.adminOK(r) {
+		return true
+	}
+	writeErr(w, http.StatusUnauthorized, "invalid admin key")
+	return false
+}
+
+// handleListSubscriptions returns every subscription class.
+func (a *app) handleListSubscriptions(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAdmin(w, r) {
+		return
+	}
+	var subs []Subscription
+	a.db.Order("name asc").Find(&subs)
+	writeJSON(w, http.StatusOK, map[string]any{"data": subs})
+}
+
+// handleCreateSubscription adds a subscription class.
+func (a *app) handleCreateSubscription(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAdmin(w, r) {
+		return
+	}
+	var in struct {
+		Name                string `json:"name"`
+		MonthlyInputTokens  int64  `json:"monthly_input_tokens"`
+		MonthlyOutputTokens int64  `json:"monthly_output_tokens"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid body")
+		return
+	}
+	if strings.TrimSpace(in.Name) == "" {
+		writeErr(w, http.StatusBadRequest, "name is required")
+		return
+	}
+	if in.MonthlyInputTokens < 0 || in.MonthlyOutputTokens < 0 {
+		writeErr(w, http.StatusBadRequest, "allotments cannot be negative")
+		return
+	}
+	s := Subscription{
+		Name:                strings.TrimSpace(in.Name),
+		MonthlyInputTokens:  in.MonthlyInputTokens,
+		MonthlyOutputTokens: in.MonthlyOutputTokens,
+	}
+	if err := a.db.Create(&s).Error; err != nil {
+		writeErr(w, http.StatusInternalServerError, "could not create subscription")
+		return
+	}
+	writeJSON(w, http.StatusCreated, s)
+}
+
+// handleUpdateSubscription patches a class's name and/or monthly allotments.
+func (a *app) handleUpdateSubscription(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAdmin(w, r) {
+		return
+	}
+	id, err := strconv.Atoi(r.PathValue("id"))
+	if err != nil || id == 0 {
+		writeErr(w, http.StatusBadRequest, "invalid id")
+		return
+	}
+	var in struct {
+		Name                *string `json:"name"`
+		MonthlyInputTokens  *int64  `json:"monthly_input_tokens"`
+		MonthlyOutputTokens *int64  `json:"monthly_output_tokens"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid body")
+		return
+	}
+	var s Subscription
+	if err := a.db.First(&s, id).Error; err != nil {
+		writeErr(w, http.StatusNotFound, "subscription not found")
+		return
+	}
+	updates := map[string]any{}
+	if in.Name != nil {
+		if strings.TrimSpace(*in.Name) == "" {
+			writeErr(w, http.StatusBadRequest, "name cannot be empty")
+			return
+		}
+		updates["name"] = strings.TrimSpace(*in.Name)
+	}
+	if in.MonthlyInputTokens != nil {
+		if *in.MonthlyInputTokens < 0 {
+			writeErr(w, http.StatusBadRequest, "allotment cannot be negative")
+			return
+		}
+		updates["monthly_input_tokens"] = *in.MonthlyInputTokens
+	}
+	if in.MonthlyOutputTokens != nil {
+		if *in.MonthlyOutputTokens < 0 {
+			writeErr(w, http.StatusBadRequest, "allotment cannot be negative")
+			return
+		}
+		updates["monthly_output_tokens"] = *in.MonthlyOutputTokens
+	}
+	if len(updates) == 0 {
+		writeErr(w, http.StatusBadRequest, "no fields to update")
+		return
+	}
+	if err := a.db.Model(&s).Updates(updates).Error; err != nil {
+		writeErr(w, http.StatusInternalServerError, "could not update subscription")
+		return
+	}
+	a.db.First(&s, id)
+	writeJSON(w, http.StatusOK, s)
+}
+
+// handleDeleteSubscription removes a class. Referencing tenants fall back to
+// unlimited (OnDelete: SET NULL).
+func (a *app) handleDeleteSubscription(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAdmin(w, r) {
+		return
+	}
+	id, err := strconv.Atoi(r.PathValue("id"))
+	if err != nil || id == 0 {
+		writeErr(w, http.StatusBadRequest, "invalid id")
+		return
+	}
+	if err := a.db.Delete(&Subscription{}, id).Error; err != nil {
+		writeErr(w, http.StatusInternalServerError, "could not delete subscription")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// tenantAdminView is the superadmin console's tenant row.
+type tenantAdminView struct {
+	ID             uint          `json:"id"`
+	Name           string        `json:"name"`
+	Key            string        `json:"key"`
+	BalanceMicro   int64         `json:"balance_micro"`
+	Enabled        bool          `json:"enabled"`
+	Subscription   *Subscription `json:"subscription,omitempty"`
+	UsageThisMonth struct {
+		InputTokens  int64 `json:"input_tokens"`
+		OutputTokens int64 `json:"output_tokens"`
+		CostMicro    int64 `json:"cost_micro"`
+	} `json:"usage_this_month"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+func (a *app) tenantAdminViewOf(t Tenant) tenantAdminView {
+	v := tenantAdminView{
+		ID:           t.ID,
+		Name:         t.Name,
+		Key:          t.Key,
+		BalanceMicro: a.tenantBalance(&t),
+		Enabled:      t.Enabled,
+		CreatedAt:    t.CreatedAt,
+	}
+	v.Subscription = a.subscriptionFor(&t)
+	in, out, cost := a.monthUsage(&t)
+	v.UsageThisMonth.InputTokens = in
+	v.UsageThisMonth.OutputTokens = out
+	v.UsageThisMonth.CostMicro = cost
+	return v
+}
+
+// handleListTenants returns every tenant with its class + current-month usage.
+func (a *app) handleListTenants(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAdmin(w, r) {
+		return
+	}
+	var tenants []Tenant
+	a.db.Order("created_at asc").Find(&tenants)
+	out := make([]tenantAdminView, 0, len(tenants))
+	for _, t := range tenants {
+		out = append(out, a.tenantAdminViewOf(t))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": out})
+}
+
+// handleCreateTenant provisions a tenant and assigns its subscription class.
+func (a *app) handleCreateTenant(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAdmin(w, r) {
+		return
+	}
+	var in struct {
+		Name           string `json:"name"`
+		Key            string `json:"key"`
+		BalanceMicro   int64  `json:"balance_micro"`
+		SubscriptionID *uint  `json:"subscription_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid body")
+		return
+	}
+	if strings.TrimSpace(in.Name) == "" || strings.TrimSpace(in.Key) == "" {
+		writeErr(w, http.StatusBadRequest, "name and key are required")
+		return
+	}
+	if in.BalanceMicro < 0 {
+		writeErr(w, http.StatusBadRequest, "balance cannot be negative")
+		return
+	}
+	if in.SubscriptionID != nil {
+		var s Subscription
+		if err := a.db.First(&s, *in.SubscriptionID).Error; err != nil {
+			writeErr(w, http.StatusBadRequest, "unknown subscription_id")
+			return
+		}
+	}
+	t := Tenant{
+		Name:           strings.TrimSpace(in.Name),
+		Key:            strings.TrimSpace(in.Key),
+		Balance:        in.BalanceMicro,
+		Enabled:        true,
+		SubscriptionID: in.SubscriptionID,
+	}
+	if err := a.db.Create(&t).Error; err != nil {
+		writeErr(w, http.StatusInternalServerError, "could not create tenant (key may already exist)")
+		return
+	}
+	writeJSON(w, http.StatusCreated, a.tenantAdminViewOf(t))
+}
+
+// handleUpdateTenant patches name, enabled and/or subscription class.
+func (a *app) handleUpdateTenant(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAdmin(w, r) {
+		return
+	}
+	id, err := strconv.Atoi(r.PathValue("id"))
+	if err != nil || id == 0 {
+		writeErr(w, http.StatusBadRequest, "invalid id")
+		return
+	}
+	var in struct {
+		Name           *string `json:"name"`
+		Enabled        *bool   `json:"enabled"`
+		SubscriptionID *uint   `json:"subscription_id"` // pointer-to-pointer: nil = leave, &nil = clear
+		ClearSubscription bool `json:"clear_subscription"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid body")
+		return
+	}
+	var t Tenant
+	if err := a.db.First(&t, id).Error; err != nil {
+		writeErr(w, http.StatusNotFound, "tenant not found")
+		return
+	}
+	updates := map[string]any{}
+	if in.Name != nil {
+		if strings.TrimSpace(*in.Name) == "" {
+			writeErr(w, http.StatusBadRequest, "name cannot be empty")
+			return
+		}
+		updates["name"] = strings.TrimSpace(*in.Name)
+	}
+	if in.Enabled != nil {
+		updates["enabled"] = *in.Enabled
+	}
+	if in.ClearSubscription {
+		updates["subscription_id"] = nil
+	} else if in.SubscriptionID != nil {
+		var s Subscription
+		if err := a.db.First(&s, *in.SubscriptionID).Error; err != nil {
+			writeErr(w, http.StatusBadRequest, "unknown subscription_id")
+			return
+		}
+		updates["subscription_id"] = *in.SubscriptionID
+	}
+	if len(updates) == 0 {
+		writeErr(w, http.StatusBadRequest, "no fields to update")
+		return
+	}
+	if err := a.db.Model(&t).Updates(updates).Error; err != nil {
+		writeErr(w, http.StatusInternalServerError, "could not update tenant")
+		return
+	}
+	a.db.First(&t, id)
+	writeJSON(w, http.StatusOK, a.tenantAdminViewOf(t))
+}
+
+// handleTenantTopup adds prepaid balance to a tenant by id.
+func (a *app) handleTenantTopup(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAdmin(w, r) {
+		return
+	}
+	id, err := strconv.Atoi(r.PathValue("id"))
+	if err != nil || id == 0 {
+		writeErr(w, http.StatusBadRequest, "invalid id")
+		return
+	}
+	var in struct {
+		AmountMicro int64 `json:"amount_micro"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid body")
+		return
+	}
+	if in.AmountMicro <= 0 {
+		writeErr(w, http.StatusBadRequest, "amount_micro must be positive")
+		return
+	}
+	var t Tenant
+	if err := a.db.First(&t, id).Error; err != nil {
+		writeErr(w, http.StatusNotFound, "tenant not found")
+		return
+	}
+	a.addBalance(&t, in.AmountMicro)
 	writeJSON(w, http.StatusOK, map[string]any{"balance_micro": a.tenantBalance(&t)})
 }
 
@@ -420,10 +815,23 @@ func (a *app) routes() http.Handler {
 	mux.HandleFunc("POST /v1/embeddings", a.handleEmbed)
 	mux.HandleFunc("GET /v1/models", a.handleModels)
 	mux.HandleFunc("GET /api/tenant", a.handleTenant)
+	// Admin API — superadmin console backend (GATEWAY_ADMIN_KEY).
 	mux.HandleFunc("POST /api/admin/topup", a.handleTopup)
+	mux.HandleFunc("GET /api/admin/subscriptions", a.handleListSubscriptions)
+	mux.HandleFunc("POST /api/admin/subscriptions", a.handleCreateSubscription)
+	mux.HandleFunc("PUT /api/admin/subscriptions/{id}", a.handleUpdateSubscription)
+	mux.HandleFunc("DELETE /api/admin/subscriptions/{id}", a.handleDeleteSubscription)
+	mux.HandleFunc("GET /api/admin/tenants", a.handleListTenants)
+	mux.HandleFunc("POST /api/admin/tenants", a.handleCreateTenant)
+	mux.HandleFunc("PUT /api/admin/tenants/{id}", a.handleUpdateTenant)
+	mux.HandleFunc("POST /api/admin/tenants/{id}/topup", a.handleTenantTopup)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
+	// Superadmin console (embedded UI, same-origin).
+	mux.HandleFunc("GET /{$}", serveConsole)
+	mux.HandleFunc("GET /console", serveConsole)
+	mux.HandleFunc("GET /console/", serveConsole)
 	return a.cors(mux)
 }
 
