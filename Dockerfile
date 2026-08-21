@@ -14,11 +14,10 @@ RUN go build -trimpath -ldflags="-s -w" -o ai-gateway .
 
 FROM alpine:3.20
 WORKDIR /app
-RUN adduser -D -u 10001 dms && mkdir -p /data && chown dms /data
+RUN adduser -D -u 10001 dms
 COPY --from=builder /app/ai-gateway /app/ai-gateway
 COPY config.yaml /app/config.yaml
 USER dms
 EXPOSE 8091
-ENV GATEWAY_CONFIG_PATH=/app/config.yaml GATEWAY_DB_PATH=/data/gateway.db
-VOLUME /data
+ENV GATEWAY_CONFIG_PATH=/app/config.yaml
 ENTRYPOINT ["/app/ai-gateway"]

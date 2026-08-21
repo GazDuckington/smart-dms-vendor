@@ -8,7 +8,7 @@
 #
 # Editing config.yaml is enough to make a new local model available: the next
 # container start pulls it automatically. After editing config.yaml run:
-#     make rebuild
+#     make model-sync
 set -e
 
 GATEWAY_CONFIG="${GATEWAY_CONFIG:-/app/gateway-config.yaml}"
@@ -28,32 +28,13 @@ done
 MODELS=""
 if [ -f "$GATEWAY_CONFIG" ]; then
 	# Collect every model whose provider is "ollama".
-	MODELS=$(awk '
-		/^[a-z_]+:/ { section = $1; sub(/:.*/, "", section); next }
-		section == "models" && /^[[:space:]]*-[[:space:]]*id:/ {
-			id = $0
-			sub(/^[^:]*:[[:space:]]*/, "", id)
-			gsub(/"/, "", id)
-			sub(/[[:space:]]*#.*/, "", id)
-			gsub(/[[:space:]]+$/, "", id)
-			next
-		}
-		section == "models" && /^[[:space:]]+provider:/ {
-			p = $0
-			sub(/^[^:]*:[[:space:]]*/, "", p)
-			gsub(/"/, "", p)
-			sub(/[[:space:]]*#.*/, "", p)
-			gsub(/[[:space:]]+$/, "", p)
-			if (p == "ollama" && id != "") print id
-			id = ""
-		}
-	' "$GATEWAY_CONFIG" | sort -u)
+	MODELS=$(awk -f /app/list-ollama-models.awk "$GATEWAY_CONFIG" | sort -u)
 fi
 
 # Fall back to the historical defaults if the gateway config is missing or has
 # no ollama-provider models (so the stack still boots for a fresh checkout).
 if [ -z "$MODELS" ]; then
-	MODELS="qwen2.5:3b nomic-embed-text:latest"
+	MODELS="qwen2.5:7b nomic-embed-text:latest"
 fi
 
 for m in $MODELS; do

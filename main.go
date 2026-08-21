@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/glebarez/sqlite"
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
@@ -26,8 +27,12 @@ func main() {
 		log.Fatalf("load gateway config: %v", err)
 	}
 
-	dbPath := getenv("GATEWAY_DB_PATH", "/data/gateway.db")
-	db, err := gorm.Open(sqlite.Open(dbPath), &gorm.Config{
+	// Production runs on PostgreSQL (GATEWAY_DATABASE_URL, a postgres:// DSN)
+	// so the schema is reachable from remote SQL tools over TCP. A bare file
+	// path (GATEWAY_DB_PATH) is accepted as a SQLite fallback for `go run` /
+	// tests. The schema itself is always owned by golang-migrate.
+	dsn := getenv("GATEWAY_DATABASE_URL", getenv("GATEWAY_DB_PATH", "/data/gateway.db"))
+	db, err := gorm.Open(openDB(dsn), &gorm.Config{
 		Logger: logger.Default.LogMode(logger.Warn),
 	})
 	if err != nil {
@@ -56,10 +61,19 @@ func main() {
 	}
 	port := getenv("PORT", "8091")
 	addr := ":" + port
-	log.Printf("ai-gateway listening on %s (db %s, %d models)", addr, dbPath, len(cfg.Models))
+	log.Printf("ai-gateway listening on %s (db %s, %d models)", addr, dsn, len(cfg.Models))
 	if err := http.ListenAndServe(addr, a.routes()); err != nil {
 		log.Fatal(err)
 	}
+}
+
+// openDB picks the GORM dialector for a DSN: postgres:// URLs use the
+// PostgreSQL driver, anything else is treated as a SQLite file path.
+func openDB(dsn string) gorm.Dialector {
+	if strings.HasPrefix(dsn, "postgres://") || strings.HasPrefix(dsn, "postgresql://") {
+		return postgres.Open(dsn)
+	}
+	return sqlite.Open(dsn)
 }
 
 // splitCSV splits a comma-separated list, trimming whitespace and empties.

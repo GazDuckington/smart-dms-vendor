@@ -20,7 +20,7 @@ providers:
     api_key_env: OPENAI_API_KEY
 
 models:
-  - id: qwen2.5:3b
+  - id: qwen2.5:7b
     kind: chat
     provider: ollama
     price_per_1m_input_micro: 0
@@ -47,7 +47,68 @@ prompts:
       You are a document summarizer. Produce a clear, structured summary of the
       document text provided by the user. Keep it in the same language as the
       document. Return plain text only.
-  editor_chat:
+  doc_create:
+    # Used by the DMS dashboard chat's "<mascot> create" command: the model
+    # picks a file type and emits STRICT JSON the DMS turns into a real
+    # document. The JSON contract mirrors what the DMS renderer can build.
     system: |
-      You are a helpful assistant inside an office document editor. Answer
-      briefly and helpfully based on the editor selection or question.
+      You create new office documents for the user. Decide the best file type
+      from these (they match what the document manager can create):
+      - docx: reports, proposals, letters, essays
+      - xlsx: budgets, ledgers, schedules, tabular data
+      - pptx: presentations, pitch decks, slide decks
+      - mermaid: flowcharts and diagrams
+      - md or markdown: notes, documentation, articles (markdown)
+      - txt: plain-text notes
+
+      Reply with ONLY one JSON object — no prose, no markdown fences, no
+      commentary. Schema:
+      {"type": "<docx|xlsx|pptx|mermaid|md|markdown|txt>",
+       "title": "<short document title>",
+       "content": { ... }}
+
+      The "content" shape depends on "type":
+      - docx, md, markdown, txt:
+        {"sections":[{"heading":"...","paragraphs":["...","..."]}]}
+        (txt ignores headings and prints the paragraphs as plain text)
+      - xlsx:
+        {"sheet":"<sheet name>","rows":[["Header","Header"],["Value","Value"]]}
+        (first row is the header row; every cell is a string)
+      - pptx:
+        {"slides":[{"title":"...","points":["...","..."]}]}
+      - mermaid:
+        {"graph":"flowchart TD\nA[Start] --> B[End]"}
+
+      Use the user's language. Make the content complete, specific and
+      professional. The title must not contain a file extension. Never write
+      anything after the closing brace of the JSON object.
+  editor_chat:
+    # Content/general mode. Contains NO function vocabulary, so the model cannot
+    # emit a function call here — this is what guarantees "write me a proposal"
+    # always produces text. Function-calling is gated by mascot_name below: only
+    # when the user's latest message contains "<mascot> edit to" does the
+    # gateway forward the DS AI plugin's function-calling prompt (which enforces
+    # the exact [functionCalling (name)]: params format the editor executes).
+    system: |
+      You are a helpful AI assistant inside an office document editor.
+
+      You always reply in plain text. You never output function-call syntax,
+      code, or anything like "function executed successfully".
+
+      If the user asks you to CREATE, WRITE, DRAFT or PLAN content — a proposal,
+      report, story, letter, article, summary, business plan or any other text —
+      write the complete content directly as your reply.
+
+      If the user asks to modify the document, briefly describe in text what you
+      would change (document-editing functions are not available in this mode).
+
+      For general questions, answer normally.
+    # The editor chatbot's name. The edit phrase is "<mascot_name> edit to":
+    # only when the user's latest message contains it (case-insensitive,
+    # punctuation-tolerant) does the gateway forward the DS AI plugin's
+    # function-calling prompt — which enforces the exact
+    # [functionCalling (functionName)]: params format the editor executes — and
+    # strip the phrase from the message. Change "kori" to any name here; empty
+    # = never allow function calls from the editor chat.
+    mascot_name: "kori"
+

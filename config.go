@@ -29,6 +29,25 @@ type ModelConfig struct {
 // DMS references tasks by id; the exact wording is never client-controlled.
 type PromptTemplate struct {
 	System string `yaml:"system"`
+	// MascotName, when non-empty, is the editor chatbot's name. It builds the
+	// edit phrase "<mascot> edit to": when the user's latest message contains
+	// that phrase (case-insensitive, punctuation-tolerant), the DS AI plugin's
+	// function-calling prompt is forwarded unchanged — it enforces the exact
+	// [functionCalling (functionName)]: params format the editor executes — and
+	// the phrase is stripped from the message. Otherwise the content prompt
+	// (which contains no function vocabulary) is used, so content requests can
+	// never be hijacked by a function call. Empty = never allow function calls
+	// from the editor chat.
+	MascotName string `yaml:"mascot_name"`
+}
+
+// editPhrase is the "<mascot> edit to" invocation phrase, or "" when no mascot
+// is configured (functions disabled for editor_chat).
+func (t PromptTemplate) editPhrase() string {
+	if name := strings.TrimSpace(t.MascotName); name != "" {
+		return name + " edit to"
+	}
+	return ""
 }
 
 // Config is the operator-owned gateway configuration (mounted read-only).

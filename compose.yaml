@@ -1,9 +1,12 @@
 # Smart DMS AI gateway — standalone compose file.
 #
 # The gateway is the vendor-owned AI control plane and lives in its OWN git
-# repo. It does NOT share docker networks with the app stack: the DMS talks to
-# it over HTTP (host) with an X-API-Key header per request. Its model backend
-# (Ollama) runs HERE too, on this project's own internal network.
+# repo. It is FULLY self-contained: it runs its own PostgreSQL (smart_gateway)
+# and its own model runtime (Ollama), so it can run without the DMS app stack.
+# The DMS, by contrast, depends on this gateway — the app forwards all AI work
+# here and the gateway bills each tenant for the tokens. "Monetization"
+# (subscriptions, prepaid balances, usage ledger) lives in the gateway's own DB,
+# completely separate from the client's smart_dms database.
 #
 # Build + run from THIS repo (not the DMS stack): `make up` / `make build`.
 
@@ -18,6 +21,10 @@ services:
       - "127.0.0.1:${GATEWAY_PORT:-8091}:8091"
     environment:
       - PORT=8091
+      # Config is live-mounted read-only (see volumes below); the gateway reads
+      # it from there so editing config.yaml + `make model-sync` (or a restart)
+      # takes effect without rebuilding the image.
+      - GATEWAY_CONFIG_PATH=/app/gateway-config.yaml
       - GATEWAY_ADMIN_KEY=${GATEWAY_ADMIN_KEY:?set GATEWAY_ADMIN_KEY in .env}
       - GATEWAY_DEFAULT_TENANT_KEY=${GATEWAY_DEFAULT_TENANT_KEY:?set GATEWAY_DEFAULT_TENANT_KEY in .env}
       - GATEWAY_DEFAULT_TENANT_BALANCE_MICRO=${GATEWAY_DEFAULT_TENANT_BALANCE_MICRO:-10000000}
@@ -30,13 +37,42 @@ services:
       - OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-http://ollama:11434}
       # Optional cloud provider keys the gateway routes to (see config.yaml).
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
-    # The SQLite file is bind-mounted from the repo so golang-migrate (run on
-    # the HOST via `make migrate-up`) manages the same schema the container
-    # uses. `make up` applies migrations before starting the stack.
+      # Gateway-owned PostgreSQL (own cluster, own credentials, own database).
+      # Reached by service name on this project's internal network — the DMS's
+      # Postgres is never touched.
+      - GATEWAY_DATABASE_URL=postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}?sslmode=disable
+    depends_on:
+      postgres:
+        condition: service_healthy
     volumes:
-      - ./gateway.db:/data/gateway.db
+      - ./config.yaml:/app/gateway-config.yaml:ro
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "-", "http://localhost:8091/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # PostgreSQL — the gateway's OWN database cluster (subscriptions, tenants,
+  # usage ledger). Separate from the client's smart_dms cluster; the gateway
+  # runs fine on a machine with no DMS at all. Host port defaults to 5433 so it
+  # never collides with the DMS cluster on 5432; expose it to remote SQL tools
+  # (DBeaver/Beekeeper) on whatever port you choose.
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: postgres:17-alpine
+    container_name: smart-dms-gateway-postgres
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5433}:5432"
+    environment:
+      - POSTGRES_USER=${POSTGRES_USER:?set POSTGRES_USER in .env}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      - POSTGRES_DB=${POSTGRES_DB:?set POSTGRES_DB in .env}
+    volumes:
+      - gateway-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -58,6 +94,7 @@ services:
       # Model list source: this repo's config.yaml (mounted read-only; the
       # entrypoint reads it to know which local models to pull).
       - ./config.yaml:/app/gateway-config.yaml:ro
+      - ./scripts/list-ollama-models.awk:/app/list-ollama-models.awk:ro
     entrypoint: ["/bin/sh", "/app/ollama-init.sh"]
     environment:
       # Keep the chat model resident between messages. The default 5m
@@ -97,3 +134,4 @@ services:
 
 volumes:
   ollama-data:
+  gateway-postgres-data:

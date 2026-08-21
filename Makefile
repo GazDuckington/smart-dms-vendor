@@ -14,21 +14,38 @@ export
 GO  := go
 GOBIN_DIR := $(shell go env GOPATH)/bin
 
-# SQLite schema managed by golang-migrate (built with the sqlite3 driver).
-MIGRATIONS_DIR ?= migrations
-DB_PATH       ?= gateway.db
+# PostgreSQL schema managed by golang-migrate. The gateway runs its OWN cluster
+# (this repo's `postgres` service, database smart_gateway) — fully separate from
+# the client's smart_dms database. DSN lives in .env as GATEWAY_DATABASE_URL.
+MIGRATIONS_DIR  ?= migrations
+# Force the gateway's OWN DSN. `:=` (not `?=`) so an inherited DATABASE_URL
+# from the DMS repo's Makefile (which exports its smart_dms DSN when it recurses
+# into this repo via gateway-up) can never hijack our migrations.
+DATABASE_URL    := $(GATEWAY_DATABASE_URL)
 MIGRATE_VERSION := v4.19.1
-MIGRATE_BIN   := $(GOBIN_DIR)/migrate
-MIGRATE       := $(MIGRATE_BIN) -path $(MIGRATIONS_DIR) -database "sqlite3://$(abspath $(DB_PATH))"
+MIGRATE_BIN     := $(GOBIN_DIR)/migrate
+MIGRATE         := $(MIGRATE_BIN) -path $(MIGRATIONS_DIR) -database "$(DATABASE_URL)"
 
-.PHONY: build up down logs test dev rebuild \
+.PHONY: build up up-db down logs test dev rebuild model-sync \
         migrate-install migrate-up migrate-down migrate-drop migrate-version migrate-create migrate-force
 
 build:
 	docker compose build
 
-up: build migrate-up
+# Bring the whole gateway stack up, standalone (no DMS required): start its own
+# Postgres first, migrate, then launch the gateway + Ollama.
+up: build
+	docker compose up -d postgres
+	@echo "waiting for gateway postgres..."
+	@for i in $$(seq 1 30); do \
+		docker inspect -f '{{.State.Health.Status}}' smart-dms-gateway-postgres 2>/dev/null | grep -q healthy && break; \
+		sleep 1; \
+	done
+	$(MAKE) migrate-up
 	docker compose up -d
+
+up-db: ## Start only the gateway's Postgres (needed before `make dev`)
+	docker compose up -d postgres
 
 down:
 	docker compose down
@@ -39,23 +56,37 @@ logs:
 rebuild:
 	docker compose up -d --build
 
+# Pull every ollama-provider model listed in config.yaml into the Ollama
+# container, then restart the gateway so it reloads the live-mounted config.
+# Editing config.yaml + `make model-sync` is all it takes to switch local
+# models — no image rebuild required. Uses the same awk extraction (single
+# source) as the ollama-init.sh entrypoint.
+model-sync:
+	@mods=$$(awk -f scripts/list-ollama-models.awk config.yaml | sort -u); \
+	test -n "$$mods" || { echo "no ollama-provider models found in config.yaml"; exit 1; }; \
+	for m in $$mods; do \
+		echo "== pulling $$m =="; \
+		docker exec smart-dms-ai-gateway-ollama ollama pull "$$m" || exit 1; \
+	done; \
+	docker compose restart ai-gateway
+
 test:
 	go test ./... -count=1
 
-# Native run (hot iteration); config + sqlite live in this repo. Migrations
-# run against the SAME gateway.db the docker container bind-mounts.
+# Native run (hot iteration); config + the gateway's own Postgres live locally.
+# Requires the gateway Postgres to be up (`make up` or `make up-db`).
 dev: migrate-up
 	GATEWAY_CONFIG_PATH=config.yaml \
-	GATEWAY_DB_PATH=./gateway.db \
+	GATEWAY_DATABASE_URL=$(DATABASE_URL) \
 	PORT=8091 \
 	go run .
 
 # ---------------------------------------------------------------------------
-# Migrations (golang-migrate CLI). DB_PATH is host-accessible and bind-mounted
-# into the container (compose.yaml: ./gateway.db:/data/gateway.db), so these
-# targets manage the schema the running gateway actually uses.
+# Migrations (golang-migrate CLI) against the gateway's OWN smart_gateway
+# Postgres — same DB the container uses, so the running gateway's schema is
+# always manageable from the host, and by any remote SQL client over TCP.
 # ---------------------------------------------------------------------------
-migrate-install: ## Build the migrate CLI (SQLite driver)
+migrate-install: ## Build the migrate CLI (postgres + sqlite drivers)
 	@mkdir -p $(GOBIN_DIR)
 	@if [ ! -x "$(MIGRATE_BIN)" ]; then \
 		echo "Installing golang-migrate $(MIGRATE_VERSION) into $(GOBIN_DIR)"; \

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -228,16 +229,57 @@ func (a *app) handleChat(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusTooManyRequests, err.Error())
 		return
 	}
-	// Vendor-owned prompt template: always injected as the first system
-	// message for the requested task. It goes BEFORE any client-supplied
-	// system message (RAG grounding, editor doc context) so the operator's
-	// instruction is never overridable by the DMS.
+	// Vendor-owned prompt template: injected as the most recent system message,
+	// placed directly before the final user turn. This puts the operator's
+	// instruction LAST among system messages so it dominates any client-supplied
+	// system prompt (e.g. the DS AI plugin's aggressive function-calling prompt)
+	// instead of being overridden by it. Falls back to prepending if the client
+	// sent no user message.
+	//
+	// editor_chat function gate: the configured edit_phrase (e.g. "Fred, edit
+	// to") in the latest user message switches to EDIT MODE — the DS's own
+	// function-calling prompt is forwarded unchanged because it enforces the
+	// exact [functionCalling (name)]: params format the DS executes, and the
+	// phrase is stripped from the message. In CONTENT MODE that boilerplate is
+	// stripped and the vendor content prompt (which contains no function
+	// vocabulary) is injected, so content requests can never be hijacked into a
+	// function call.
+	last := lastUserMessage(in.Messages)
+	phrase := a.cfg.Prompts["editor_chat"].editPhrase()
+	editMode := in.Task == "editor_chat" && phrase != "" && last != "" &&
+		strings.Contains(normalizeForMatch(last), normalizeForMatch(phrase))
 	msgs := make([]msg, 0, len(in.Messages)+1)
-	if tpl, ok := a.cfg.Prompts[in.Task]; ok && tpl.System != "" {
-		msgs = append(msgs, msg{Role: "system", Content: tpl.System})
+	for i, m0 := range in.Messages {
+		if in.Task == "editor_chat" && !editMode && m0.Role == "system" && isDSFunctionBoilerplate(m0.Content) {
+			continue
+		}
+		content := m0.Content
+		if editMode && m0.Role == "user" && i == len(in.Messages)-1 {
+			content = stripPhrase(content, phrase)
+		}
+		msgs = append(msgs, msg{Role: m0.Role, Content: content})
 	}
-	for _, m0 := range in.Messages {
-		msgs = append(msgs, msg{Role: m0.Role, Content: m0.Content})
+	prompt := ""
+	if tpl, ok := a.cfg.Prompts[in.Task]; ok && tpl.System != "" {
+		if !(in.Task == "editor_chat" && editMode) {
+			prompt = tpl.System
+		}
+	}
+	if prompt != "" {
+		lastUser := -1
+		for i, m := range msgs {
+			if m.Role == "user" {
+				lastUser = i
+			}
+		}
+		p := msg{Role: "system", Content: prompt}
+		if lastUser >= 0 {
+			msgs = append(msgs, msg{})
+			copy(msgs[lastUser+1:], msgs[lastUser:])
+			msgs[lastUser] = p
+		} else {
+			msgs = append([]msg{p}, msgs...)
+		}
 	}
 
 	if a.tenantBalance(t) <= 0 {
@@ -333,6 +375,53 @@ func (a *app) handleChat(w http.ResponseWriter, r *http.Request) {
 type embedRequest struct {
 	Model string          `json:"model"`
 	Input json.RawMessage `json:"input"`
+}
+
+// isDSFunctionBoilerplate reports whether a client-supplied system message is
+// the OnlyOffice DS AI plugin's function-calling boilerplate, which the gateway
+// replaces with its own vendor prompt for editor_chat requests.
+func isDSFunctionBoilerplate(content string) bool {
+	return strings.Contains(content, "[functionCalling") ||
+		strings.Contains(content, "AVAILABLE FUNCTIONS") ||
+		strings.Contains(content, "writeMacro")
+}
+
+func lastUserMessage(msgs []chatMessage) string {
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role == "user" {
+			return msgs[i].Content
+		}
+	}
+	return ""
+}
+
+// normalizeForMatch lowercases s, replaces punctuation with spaces and
+// collapses whitespace, so "Kori, edit to ..." matches phrase "kori edit to".
+func normalizeForMatch(s string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(s) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == ' ' {
+			b.WriteRune(r)
+		} else {
+			b.WriteRune(' ')
+		}
+	}
+	return strings.Join(strings.Fields(b.String()), " ")
+}
+
+// stripPhrase removes every case-insensitive occurrence of phrase from s,
+// tolerating punctuation between its words ("Kori, edit to" -> "kori edit to").
+func stripPhrase(s, phrase string) string {
+	words := strings.Fields(phrase)
+	if len(words) == 0 {
+		return s
+	}
+	parts := make([]string, len(words))
+	for i, w := range words {
+		parts[i] = regexp.QuoteMeta(w)
+	}
+	re := regexp.MustCompile(`(?i)` + strings.Join(parts, `\W*`))
+	return strings.Join(strings.Fields(re.ReplaceAllString(s, " ")), " ")
 }
 
 func (a *app) handleEmbed(w http.ResponseWriter, r *http.Request) {
