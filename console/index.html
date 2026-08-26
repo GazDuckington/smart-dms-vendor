@@ -263,16 +263,26 @@ async function loadTenants() {
     const capIn = sub ? sub.monthly_input_tokens : 0;
     const capOut = sub ? sub.monthly_output_tokens : 0;
     const on = t.enabled ? '<span class="badge on">enabled</span>' : '<span class="badge off">disabled</span>';
+    const subOpts = '<option value=""' + (!sub ? " selected" : "") + '>(none)</option>' + subs.map((s) =>
+      '<option value="' + s.id + '"' + (sub && sub.id === s.id ? " selected" : "") + '>' + s.name + '</option>').join("");
+    const subSelect = '<select style="width:auto;padding:4px 6px;font-size:12px" onchange="changeTenantSub(' + t.id + ',this.value)">' + subOpts + '</select>';
     return '<tr>' +
       '<td><strong>' + t.name + "</strong><br><span class='muted'>" + on + "</span></td>" +
-      '<td>' + (sub ? sub.name : "<span class='muted'>none</span>") + '</td>' +
+      '<td>' + subSelect + '</td>' +
       '<td><div class="muted">in</div>' + tokenBar(u.input_tokens || 0, capIn) +
       '<div class="muted" style="margin-top:6px">out</div>' + tokenBar(u.output_tokens || 0, capOut) + "</td>" +
       '<td><strong>' + fmtMicro(t.balance_micro) + '</strong><br><span class="muted">' + fmtMicro(u.cost_micro) + " used</span></td>" +
       '<td class="right"><button class="ghost" onclick="topup(' + t.id + ')">Top up</button> ' +
-      '<button class="ghost" onclick="editTenant(' + t.id + ')">Edit</button> ' +
       '<button class="ghost" onclick="regenKey(' + t.id + ')">Regenerate key</button></td></tr>';
   }).join("");
+}
+
+async function changeTenantSub(id, val) {
+  const body = val === "" ? { clear_subscription: true } : { subscription_id: parseInt(val, 10) };
+  try {
+    await api("/api/admin/tenants/" + id, "PUT", body);
+    await loadTenants();
+  } catch (e) { alert(e.message); }
 }
 
 async function createTenant() {
