@@ -107,9 +107,9 @@ func seed(db *gorm.DB) {
 	if count > 0 {
 		return
 	}
-	key := os.Getenv("GATEWAY_DEFAULT_TENANT_KEY")
+	key := genKey()
 	if key == "" {
-		log.Fatal("GATEWAY_DEFAULT_TENANT_KEY is required (seed tenant)")
+		log.Fatal("could not generate default tenant key")
 	}
 	balance := int64(10_000_000) // $10 default
 	if v := os.Getenv("GATEWAY_DEFAULT_TENANT_BALANCE_MICRO"); v != "" {
@@ -121,5 +121,5 @@ func seed(db *gorm.DB) {
 	if err := db.Create(&t).Error; err != nil {
 		log.Fatalf("seed tenant: %v", err)
 	}
-	log.Printf("seeded default tenant key=%q balance=%d micro", key, balance)
+	log.Printf("seeded default tenant — key=%s balance=%d micro", key, balance)
 }

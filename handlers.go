@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -15,13 +17,22 @@ import (
 	"gorm.io/gorm"
 )
 
+func genKey() string {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return ""
+	}
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
 // app wires the store, operator config and per-tenant billing state.
 type app struct {
 	db          *gorm.DB
 	cfg         *Config
 	adminKey    string
-	corsOrigins []string // allowed browser origins (comma list via GATEWAY_CORS_ORIGINS)
-	mu          sync.Mutex // serializes balance mutations
+	corsMu      sync.RWMutex // guards corsOrigins
+	corsOrigins []string     // mutable; managed via admin API
+	mu          sync.Mutex   // serializes balance mutations
 }
 
 // ---------------------------------------------------------------------------
@@ -73,6 +84,8 @@ func (a *app) cors(next http.Handler) http.Handler {
 // it is on the explicit allow-list (GATEWAY_CORS_ORIGINS) or it is same-origin
 // with the request host (the embedded admin console).
 func (a *app) originAllowed(r *http.Request, origin string) bool {
+	a.corsMu.RLock()
+	defer a.corsMu.RUnlock()
 	if slicesContains(a.corsOrigins, origin) {
 		return true
 	}
@@ -709,11 +722,13 @@ func (a *app) handleDeleteSubscription(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-// tenantAdminView is the superadmin console's tenant row.
+// tenantAdminView is the superadmin console's tenant row. Key is only included
+// in the response when it's newly generated (createTenant) to show to the
+// operator once; subsequent fetches omit it to avoid leaking secrets in logs.
 type tenantAdminView struct {
 	ID             uint          `json:"id"`
 	Name           string        `json:"name"`
-	Key            string        `json:"key"`
+	Key            string        `json:"key,omitempty"`
 	BalanceMicro   int64         `json:"balance_micro"`
 	Enabled        bool          `json:"enabled"`
 	Subscription   *Subscription `json:"subscription,omitempty"`
@@ -729,7 +744,6 @@ func (a *app) tenantAdminViewOf(t Tenant) tenantAdminView {
 	v := tenantAdminView{
 		ID:           t.ID,
 		Name:         t.Name,
-		Key:          t.Key,
 		BalanceMicro: a.tenantBalance(&t),
 		Enabled:      t.Enabled,
 		CreatedAt:    t.CreatedAt,
@@ -756,14 +770,15 @@ func (a *app) handleListTenants(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"data": out})
 }
 
-// handleCreateTenant provisions a tenant and assigns its subscription class.
+// handleCreateTenant provisions a tenant. The API key is generated automatically
+// and returned only in this response — the operator must share it with the tenant
+// via a secure channel (email, encrypted message, etc.).
 func (a *app) handleCreateTenant(w http.ResponseWriter, r *http.Request) {
 	if !a.requireAdmin(w, r) {
 		return
 	}
 	var in struct {
 		Name           string `json:"name"`
-		Key            string `json:"key"`
 		BalanceMicro   int64  `json:"balance_micro"`
 		SubscriptionID *uint  `json:"subscription_id"`
 	}
@@ -771,8 +786,8 @@ func (a *app) handleCreateTenant(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid body")
 		return
 	}
-	if strings.TrimSpace(in.Name) == "" || strings.TrimSpace(in.Key) == "" {
-		writeErr(w, http.StatusBadRequest, "name and key are required")
+	if strings.TrimSpace(in.Name) == "" {
+		writeErr(w, http.StatusBadRequest, "name is required")
 		return
 	}
 	if in.BalanceMicro < 0 {
@@ -786,9 +801,14 @@ func (a *app) handleCreateTenant(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	gen := genKey()
+	if gen == "" {
+		writeErr(w, http.StatusInternalServerError, "could not generate tenant key")
+		return
+	}
 	t := Tenant{
 		Name:           strings.TrimSpace(in.Name),
-		Key:            strings.TrimSpace(in.Key),
+		Key:            gen,
 		Balance:        in.BalanceMicro,
 		Enabled:        true,
 		SubscriptionID: in.SubscriptionID,
@@ -797,7 +817,9 @@ func (a *app) handleCreateTenant(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "could not create tenant (key may already exist)")
 		return
 	}
-	writeJSON(w, http.StatusCreated, a.tenantAdminViewOf(t))
+	v := a.tenantAdminViewOf(t)
+	v.Key = gen // include only in the create response
+	writeJSON(w, http.StatusCreated, v)
 }
 
 // handleUpdateTenant patches name, enabled and/or subscription class.
@@ -888,6 +910,38 @@ func (a *app) handleTenantTopup(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"balance_micro": a.tenantBalance(&t)})
 }
 
+// handleTenantRegenerateKey rotates a tenant's API key. The new key is returned
+// in the response; the old key is invalidated immediately. The operator must
+// share the new key with the tenant via a secure channel.
+func (a *app) handleTenantRegenerateKey(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAdmin(w, r) {
+		return
+	}
+	id, err := strconv.Atoi(r.PathValue("id"))
+	if err != nil || id == 0 {
+		writeErr(w, http.StatusBadRequest, "invalid id")
+		return
+	}
+	var t Tenant
+	if err := a.db.First(&t, id).Error; err != nil {
+		writeErr(w, http.StatusNotFound, "tenant not found")
+		return
+	}
+	gen := genKey()
+	if gen == "" {
+		writeErr(w, http.StatusInternalServerError, "could not generate new key")
+		return
+	}
+	if err := a.db.Model(&t).UpdateColumn("key", gen).Error; err != nil {
+		writeErr(w, http.StatusInternalServerError, "could not update key")
+		return
+	}
+	a.db.First(&t, id)
+	v := a.tenantAdminViewOf(t)
+	v.Key = gen // include only in the regenerate response
+	writeJSON(w, http.StatusOK, v)
+}
+
 func (a *app) providerFor(id string) (provider, bool) {
 	switch id {
 	case "ollama":
@@ -896,6 +950,34 @@ func (a *app) providerFor(id string) (provider, bool) {
 		return openAIProvider{}, true
 	}
 	return nil, false
+}
+
+// handleGetCORS returns the current allowed browser origins.
+func (a *app) handleGetCORS(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAdmin(w, r) {
+		return
+	}
+	a.corsMu.RLock()
+	defer a.corsMu.RUnlock()
+	writeJSON(w, http.StatusOK, map[string]any{"origins": a.corsOrigins})
+}
+
+// handlePutCORS replaces the allowed browser origins list. Pass {"origins": [...]}.
+func (a *app) handlePutCORS(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAdmin(w, r) {
+		return
+	}
+	var in struct {
+		Origins []string `json:"origins"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid body")
+		return
+	}
+	a.corsMu.Lock()
+	a.corsOrigins = in.Origins
+	a.corsMu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]any{"origins": in.Origins})
 }
 
 func (a *app) routes() http.Handler {
@@ -914,6 +996,9 @@ func (a *app) routes() http.Handler {
 	mux.HandleFunc("POST /api/admin/tenants", a.handleCreateTenant)
 	mux.HandleFunc("PUT /api/admin/tenants/{id}", a.handleUpdateTenant)
 	mux.HandleFunc("POST /api/admin/tenants/{id}/topup", a.handleTenantTopup)
+	mux.HandleFunc("POST /api/admin/tenants/{id}/regenerate-key", a.handleTenantRegenerateKey)
+	mux.HandleFunc("GET /api/admin/cors-origins", a.handleGetCORS)
+	mux.HandleFunc("PUT /api/admin/cors-origins", a.handlePutCORS)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})

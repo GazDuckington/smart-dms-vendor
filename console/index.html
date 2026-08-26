@@ -72,6 +72,7 @@
     <div class="tabs">
       <button id="tabTenants" class="active" onclick="showTab('tenants')">Tenants</button>
       <button id="tabSubs" onclick="showTab('subs')">Subscription classes</button>
+      <button id="tabCORS" onclick="showTab('cors')">CORS</button>
     </div>
 
     <section id="viewTenants">
@@ -79,16 +80,24 @@
         <h2>Provision tenant</h2>
         <div class="form-row">
           <input id="tName" placeholder="Name (e.g. Acme Corp)">
-          <input id="tKey" placeholder="API key for the DMS backend (X-API-Key)">
           <input id="tBalance" type="number" placeholder="Initial balance (micro-USD)" value="10000000">
           <select id="tSub"></select>
           <button class="act" onclick="createTenant()">Create</button>
+        </div>
+        <p class="muted">The gateway generates a unique API key. Copy it and share it with the tenant via a secure channel (email, encrypted message, etc.).</p>
+      </div>
+      <div id="newKeyBanner" class="card" style="display:none;border-color:var(--good)">
+        <h2 style="color:var(--good)">Tenant created — share this key securely</h2>
+        <div style="display:flex;align-items:center;gap:8px">
+          <code id="newKeyValue" class="mono" style="font-size:15px;flex:1"></code>
+          <button class="ghost" onclick="copyText($('newKeyValue').textContent).then(()=>{this.textContent='Copied!'})">Copy</button>
+          <button class="ghost" onclick="$('newKeyBanner').style.display='none'">Dismiss</button>
         </div>
       </div>
       <div class="card">
         <h2>Tenants</h2>
         <table>
-          <thead><tr><th>Tenant</th><th>API key</th><th>Subscription</th><th>Tokens this month</th><th>Balance</th><th></th></tr></thead>
+          <thead><tr><th>Tenant</th><th>Subscription</th><th>Tokens this month</th><th>Balance</th><th></th></tr></thead>
           <tbody id="tenantRows"></tbody>
         </table>
       </div>
@@ -111,6 +120,17 @@
           <thead><tr><th>Class</th><th>Input / month</th><th>Output / month</th><th></th></tr></thead>
           <tbody id="subRows"></tbody>
         </table>
+      </div>
+    </section>
+
+    <section id="viewCORS" style="display:none">
+      <div class="card">
+        <h2>Allowed browser origins</h2>
+        <p class="muted">Browser origins listed here may call the gateway API cross-origin. Same-origin requests (the console at this URL) always work. Server-to-server calls (DMS backend) have no Origin header and are always allowed.</p>
+        <div style="margin:12px 0">
+          <textarea id="corsOrigins" rows="4" style="width:100%;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px 10px;color:var(--text);font:inherit;resize:vertical" placeholder="https://example.com&#10;http://localhost:3000"></textarea>
+        </div>
+        <button class="act" onclick="saveCORS()">Save origins</button>
       </div>
     </section>
   </main>
@@ -174,11 +194,26 @@ function logout() {
 function showTab(name) {
   $("tabTenants").classList.toggle("active", name === "tenants");
   $("tabSubs").classList.toggle("active", name === "subs");
+  $("tabCORS").classList.toggle("active", name === "cors");
   $("viewTenants").style.display = name === "tenants" ? "block" : "none";
   $("viewSubs").style.display = name === "subs" ? "block" : "none";
+  $("viewCORS").style.display = name === "cors" ? "block" : "none";
+  if (name === "cors") loadCORS();
 }
 
 function refreshAll() { loadSubs().then(loadTenants); }
+
+async function loadCORS() {
+  const d = await api("/api/admin/cors-origins");
+  $("corsOrigins").value = (d.origins || []).join("\n");
+}
+
+async function saveCORS() {
+  const raw = $("corsOrigins").value.trim();
+  const origins = raw ? raw.split("\n").map(s => s.trim()).filter(Boolean) : [];
+  await api("/api/admin/cors-origins", "PUT", { origins });
+  alert("CORS origins saved.");
+}
 
 async function loadSubs() {
   const d = await api("/api/admin/subscriptions");
@@ -207,24 +242,26 @@ async function loadTenants() {
     const on = t.enabled ? '<span class="badge on">enabled</span>' : '<span class="badge off">disabled</span>';
     return '<tr>' +
       '<td><strong>' + t.name + "</strong><br><span class='muted'>" + on + "</span></td>" +
-      '<td class="mono"><span class="copy" onclick="copyText(\'' + t.key.replace(/'/g, "") + '\')" title="copy">' + t.key.slice(0, 24) + "…</span></td>" +
       '<td>' + (sub ? sub.name : "<span class='muted'>none</span>") + '</td>' +
       '<td><div class="muted">in</div>' + tokenBar(u.input_tokens || 0, capIn) +
       '<div class="muted" style="margin-top:6px">out</div>' + tokenBar(u.output_tokens || 0, capOut) + "</td>" +
       '<td><strong>' + fmtMicro(t.balance_micro) + '</strong><br><span class="muted">' + fmtMicro(u.cost_micro) + " used</span></td>" +
       '<td class="right"><button class="ghost" onclick="topup(' + t.id + ')">Top up</button> ' +
-      '<button class="ghost" onclick="editTenant(' + t.id + ')">Edit</button></td></tr>';
+      '<button class="ghost" onclick="editTenant(' + t.id + ')">Edit</button> ' +
+      '<button class="ghost" onclick="regenKey(' + t.id + ')">Regenerate key</button></td></tr>';
   }).join("");
 }
 
 async function createTenant() {
-  const name = $("tName").value.trim(), tkey = $("tKey").value.trim();
-  if (!name || !tkey) { alert("name and key required"); return; }
-  const body = { name, key: tkey, balance_micro: parseInt($("tBalance").value || "0", 10) };
+  const name = $("tName").value.trim();
+  if (!name) { alert("name required"); return; }
+  const body = { name, balance_micro: parseInt($("tBalance").value || "0", 10) };
   const sid = parseInt($("tSub").value, 10);
   if (sid) body.subscription_id = sid;
-  await api("/api/admin/tenants", "POST", body);
-  $("tName").value = $("tKey").value = "";
+  const r = await api("/api/admin/tenants", "POST", body);
+  $("tName").value = "";
+  $("newKeyValue").textContent = r.key || "(no key returned)";
+  $("newKeyBanner").style.display = "block";
   await loadTenants();
 }
 
@@ -246,6 +283,14 @@ function topup(id) {
   if (amt === null) return;
   api("/api/admin/tenants/" + id + "/topup", "POST", { amount_micro: parseInt(amt, 10) })
     .then(loadTenants).catch((e) => alert(e.message));
+}
+
+async function regenKey(id) {
+  const t = tenants.find((x) => x.id === id);
+  if (!confirm("Regenerate API key for " + t.name + "? The old key stops working immediately.")) return;
+  const r = await api("/api/admin/tenants/" + id + "/regenerate-key", "POST");
+  $("newKeyValue").textContent = r.key || "(no key returned)";
+  $("newKeyBanner").style.display = "block";
 }
 
 function editTenant(id) {

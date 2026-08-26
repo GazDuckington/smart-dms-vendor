@@ -26,7 +26,6 @@ services:
       # takes effect without rebuilding the image.
       - GATEWAY_CONFIG_PATH=/app/gateway-config.yaml
       - GATEWAY_ADMIN_KEY=${GATEWAY_ADMIN_KEY:?set GATEWAY_ADMIN_KEY in .env}
-      - GATEWAY_DEFAULT_TENANT_KEY=${GATEWAY_DEFAULT_TENANT_KEY:?set GATEWAY_DEFAULT_TENANT_KEY in .env}
       - GATEWAY_DEFAULT_TENANT_BALANCE_MICRO=${GATEWAY_DEFAULT_TENANT_BALANCE_MICRO:-10000000}
       # Comma-separated browser origins allowed to call the gateway. Empty =
       # server-to-server only (browser requests without a matching origin are
@@ -114,22 +113,14 @@ services:
       timeout: 5s
       retries: 30
       start_period: 30s
+    # CPU-only by default so hosts without the NVIDIA container toolkit work
+    # out of the box. GPU hosts opt in via OLLAMA_GPU_ENABLED=1 in .env, which
+    # makes the Makefile layer compose.gpu.yaml (nvidia device reservation)
+    # on top of this file. See compose.gpu.yaml for the device options.
     deploy:
       resources:
         limits:
           memory: ${OLLAMA_MEMORY}
-        reservations:
-          # Toggle inference between CPU and NVIDIA GPU via OLLAMA_GPU_DEVICES.
-          #   0      -> CPU only (default; works on hosts without nvidia toolkit)
-          #   "all"  -> every GPU on the host
-          #   2      -> exactly two GPUs
-          # The nvidia container toolkit must be installed on the host for any
-          # nonzero value (https://docs.nvidia.com/datacenter/cloud-native/
-          # container-toolkit/latest/install-guide.html).
-          devices:
-            - driver: nvidia
-              count: ${OLLAMA_GPU_DEVICES:-0}
-              capabilities: [gpu]
     restart: unless-stopped
 
 volumes:

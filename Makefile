@@ -14,6 +14,16 @@ export
 GO  := go
 GOBIN_DIR := $(shell go env GOPATH)/bin
 
+# CPU vs GPU inference. Base compose.yaml is CPU-only; setting
+# OLLAMA_GPU_ENABLED=1 in .env layers compose.gpu.yaml (nvidia device
+# reservation) on top for GPU hosts. Every docker compose call below goes
+# through $(COMPOSE) so build/up/down/logs/rebuild all stay consistent.
+ifeq ($(strip $(OLLAMA_GPU_ENABLED)),1)
+COMPOSE := docker compose -f compose.yaml -f compose.gpu.yaml
+else
+COMPOSE := docker compose
+endif
+
 # PostgreSQL schema managed by golang-migrate. The gateway runs its OWN cluster
 # (this repo's `postgres` service, database smart_gateway) — fully separate from
 # the client's smart_dms database. DSN lives in .env as GATEWAY_DATABASE_URL.
@@ -30,31 +40,31 @@ MIGRATE         := $(MIGRATE_BIN) -path $(MIGRATIONS_DIR) -database "$(DATABASE_
         migrate-install migrate-up migrate-down migrate-drop migrate-version migrate-create migrate-force
 
 build:
-	docker compose build
+	$(COMPOSE) build
 
 # Bring the whole gateway stack up, standalone (no DMS required): start its own
 # Postgres first, migrate, then launch the gateway + Ollama.
 up: build
-	docker compose up -d postgres
+	$(COMPOSE) up -d postgres
 	@echo "waiting for gateway postgres..."
 	@for i in $$(seq 1 30); do \
 		docker inspect -f '{{.State.Health.Status}}' smart-dms-gateway-postgres 2>/dev/null | grep -q healthy && break; \
 		sleep 1; \
 	done
 	$(MAKE) migrate-up
-	docker compose up -d
+	$(COMPOSE) up -d
 
 up-db: ## Start only the gateway's Postgres (needed before `make dev`)
-	docker compose up -d postgres
+	$(COMPOSE) up -d postgres
 
 down:
-	docker compose down
+	$(COMPOSE) down
 
 logs:
-	docker compose logs -f
+	$(COMPOSE) logs -f
 
 rebuild:
-	docker compose up -d --build
+	$(COMPOSE) up -d --build
 
 # Pull every ollama-provider model listed in config.yaml into the Ollama
 # container, then restart the gateway so it reloads the live-mounted config.
@@ -68,7 +78,7 @@ model-sync:
 		echo "== pulling $$m =="; \
 		docker exec smart-dms-ai-gateway-ollama ollama pull "$$m" || exit 1; \
 	done; \
-	docker compose restart ai-gateway
+	$(COMPOSE) restart ai-gateway
 
 test:
 	go test ./... -count=1

@@ -1,0 +1,19 @@
+# Smart DMS AI gateway — GPU override (opt-in).
+#
+# NOT loaded by default. The Makefile layers this file on top of compose.yaml
+# when OLLAMA_GPU_ENABLED=1 in .env (hosts with NVIDIA GPU + container
+# toolkit). Requires nvidia-container-toolkit on the host:
+# https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html
+
+services:
+  ollama:
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              # Which GPUs Ollama may use:
+              #   all -> every GPU on the host
+              #   2   -> exactly two GPUs
+              count: ${OLLAMA_GPU_DEVICES:-all}
+              capabilities: [gpu]
