@@ -136,6 +136,29 @@
   </main>
 </div>
 
+<!-- Tenant edit modal -->
+<div id="editModal" style="position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:100;display:none;align-items:center;justify-content:center">
+  <div class="card" style="width:420px;max-width:90vw">
+    <h2>Edit tenant</h2>
+    <div style="margin-bottom:8px">
+      <label class="muted">Name</label>
+      <input id="eName">
+    </div>
+    <div style="margin-bottom:8px">
+      <label class="muted">Subscription class</label>
+      <select id="eSub"></select>
+    </div>
+    <div style="margin-bottom:12px">
+      <label class="muted">Enabled</label>
+      <select id="eEnabled"><option value="true">yes</option><option value="false">no</option></select>
+    </div>
+    <div style="display:flex;gap:8px;justify-content:flex-end">
+      <button class="ghost" onclick="closeModal()">Cancel</button>
+      <button class="act" onclick="saveTenant()">Save</button>
+    </div>
+  </div>
+</div>
+
 <script>
 let subs = [];
 let tenants = [];
@@ -293,20 +316,33 @@ async function regenKey(id) {
   $("newKeyBanner").style.display = "block";
 }
 
+let editingId = null;
+
 function editTenant(id) {
+  editingId = id;
   const t = tenants.find((x) => x.id === id);
-  const options = '<option value="">(none)</option>' + subs.map((s) =>
-    '<option value="' + s.id + '"' + (t.subscription && t.subscription.id === s.id ? " selected" : "") + ">" + s.name + "</option>").join("");
-  const name = prompt("Tenant name:", t.name);
-  if (name === null) return;
-  const subIdStr = prompt("Subscription class id (blank = none):\n" + subs.map((s) => s.id + " = " + s.name).join("\n"), t.subscription ? t.subscription.id : "");
-  if (subIdStr === null) return;
-  const enableStr = prompt("Enabled? (true/false)", String(t.enabled));
-  if (enableStr === null) return;
-  const body = { name, enabled: enableStr === "true" };
-  if (subIdStr === "") body.clear_subscription = true;
-  else if (subIdStr) body.subscription_id = parseInt(subIdStr, 10);
-  api("/api/admin/tenants/" + id, "PUT", body).then(loadTenants).catch((e) => alert(e.message));
+  $("eName").value = t.name;
+  $("eEnabled").value = String(t.enabled);
+  const sel = $("eSub");
+  sel.innerHTML = '<option value="">(none / unlimited)</option>' + subs.map((s) =>
+    '<option value="' + s.id + '"' + (t.subscription && t.subscription.id === s.id ? " selected" : "") + ">" + s.name + " — " + allotmentPill(s.monthly_input_tokens) + " in / " + allotmentPill(s.monthly_output_tokens) + " out</option>").join("");
+  $("editModal").style.display = "flex";
+}
+
+function closeModal() {
+  $("editModal").style.display = "none";
+  editingId = null;
+}
+
+async function saveTenant() {
+  if (!editingId) return;
+  const body = { name: $("eName").value.trim(), enabled: $("eEnabled").value === "true" };
+  const sid = $("eSub").value;
+  if (sid === "") body.clear_subscription = true;
+  else body.subscription_id = parseInt(sid, 10);
+  await api("/api/admin/tenants/" + editingId, "PUT", body);
+  closeModal();
+  await loadTenants();
 }
 
 function editSub(id) {
