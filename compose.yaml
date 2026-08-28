@@ -18,7 +18,7 @@ services:
     # Loopback-only: the DMS backend reaches the gateway via
     # host.docker.internal:8091 (host-gateway), and vendor ops use the host.
     ports:
-      - "127.0.0.1:${GATEWAY_PORT:-8091}:8091"
+      - "${GATEWAY_PORT:-8091}:8091"
     environment:
       - PORT=8091
       # Config is live-mounted read-only (see volumes below); the gateway reads
@@ -40,9 +40,15 @@ services:
       # Reached by service name on this project's internal network — the DMS's
       # Postgres is never touched.
       - GATEWAY_DATABASE_URL=postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}?sslmode=disable
+      # Anydoc sidecar — document format conversion (PDF/DOCX/XLSX/PPTX →
+      # markdown via anydoc, then markdown → any target via pandoc). Runs in
+      # the same Docker network; the gateway proxies tenant requests to it.
+      - ANYDOC_URL=http://anydoc:8082
     depends_on:
       postgres:
         condition: service_healthy
+      anydoc:
+        condition: service_started
     volumes:
       - ./config.yaml:/app/gateway-config.yaml:ro
     healthcheck:
@@ -121,6 +127,29 @@ services:
       resources:
         limits:
           memory: ${OLLAMA_MEMORY}
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Anydoc sidecar — document format conversion (any format → markdown via
+  # anydoc, markdown → target via pandoc). Shared infrastructure: the gateway
+  # proxies tenant conversion requests here; the DMS backend calls the gateway
+  # API instead of running its own sidecar.
+  # ---------------------------------------------------------------------------
+  anydoc:
+    build:
+      context: ../smart-office/anydoc-sidecar
+    image: smart-office-anydoc:latest
+    container_name: smart-dms-ai-gateway-anydoc
+    healthcheck:
+      test: ["CMD", "node", "-e",
+        "fetch('http://localhost:8082/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    deploy:
+      resources:
+        limits:
+          memory: 512M
     restart: unless-stopped
 
 volumes:

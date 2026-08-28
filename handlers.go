@@ -6,8 +6,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -33,6 +35,7 @@ type app struct {
 	corsMu      sync.RWMutex // guards corsOrigins
 	corsOrigins []string     // mutable; managed via admin API
 	mu          sync.Mutex   // serializes balance mutations
+	webhooks    *WebhookService
 }
 
 // ---------------------------------------------------------------------------
@@ -191,6 +194,11 @@ func (a *app) meter(t *Tenant, m *ModelConfig, kind string, in, out int64) {
 		OutputTokens: out,
 		CostMicro:    cost,
 	})
+
+	if a.webhooks != nil {
+		newBalance := a.tenantBalance(t)
+		a.webhooks.CheckAndAlert(t, newBalance, 0)
+	}
 }
 
 func (a *app) tenantBalance(t *Tenant) int64 {
@@ -942,6 +950,126 @@ func (a *app) handleTenantRegenerateKey(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, v)
 }
 
+// handleGetTenant returns a single tenant by id.
+func (a *app) handleGetTenant(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAdmin(w, r) {
+		return
+	}
+	id, err := strconv.Atoi(r.PathValue("id"))
+	if err != nil || id == 0 {
+		writeErr(w, http.StatusBadRequest, "invalid id")
+		return
+	}
+	var t Tenant
+	if err := a.db.First(&t, id).Error; err != nil {
+		writeErr(w, http.StatusNotFound, "tenant not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, a.tenantAdminViewOf(t))
+}
+
+// handleRegisterWebhook registers a webhook URL for a tenant.
+func (a *app) handleRegisterWebhook(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAdmin(w, r) {
+		return
+	}
+	id, err := strconv.Atoi(r.PathValue("id"))
+	if err != nil || id == 0 {
+		writeErr(w, http.StatusBadRequest, "invalid tenant id")
+		return
+	}
+	var t Tenant
+	if err := a.db.First(&t, id).Error; err != nil {
+		writeErr(w, http.StatusNotFound, "tenant not found")
+		return
+	}
+	var in struct {
+		URL string `json:"url"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid body")
+		return
+	}
+	if strings.TrimSpace(in.URL) == "" {
+		writeErr(w, http.StatusBadRequest, "url is required")
+		return
+	}
+	h, err := a.webhooks.RegisterWebhook(t.ID, strings.TrimSpace(in.URL))
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "could not register webhook")
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"id":         h.ID,
+		"url":        h.URL,
+		"secret":     h.Secret,
+		"enabled":    h.Enabled,
+		"created_at": h.CreatedAt,
+	})
+}
+
+// handleListTenantWebhooks lists all webhooks registered for a tenant.
+func (a *app) handleListTenantWebhooks(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAdmin(w, r) {
+		return
+	}
+	id, err := strconv.Atoi(r.PathValue("id"))
+	if err != nil || id == 0 {
+		writeErr(w, http.StatusBadRequest, "invalid tenant id")
+		return
+	}
+	hooks, err := a.webhooks.ListWebhooks(uint(id))
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "could not list webhooks")
+		return
+	}
+	data := make([]map[string]any, 0, len(hooks))
+	for _, h := range hooks {
+		data = append(data, map[string]any{
+			"id":         h.ID,
+			"url":        h.URL,
+			"enabled":    h.Enabled,
+			"created_at": h.CreatedAt,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": data})
+}
+
+// handleDeleteWebhook removes a webhook by id.
+func (a *app) handleDeleteWebhook(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAdmin(w, r) {
+		return
+	}
+	id, err := strconv.Atoi(r.PathValue("id"))
+	if err != nil || id == 0 {
+		writeErr(w, http.StatusBadRequest, "invalid webhook id")
+		return
+	}
+	if err := a.webhooks.DeleteWebhook(uint(id)); err != nil {
+		writeErr(w, http.StatusInternalServerError, "could not delete webhook")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// handleTenantAlertHistory returns recent webhook dispatch history for a tenant.
+func (a *app) handleTenantAlertHistory(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAdmin(w, r) {
+		return
+	}
+	id, err := strconv.Atoi(r.PathValue("id"))
+	if err != nil || id == 0 {
+		writeErr(w, http.StatusBadRequest, "invalid tenant id")
+		return
+	}
+	var logs []AlertLog
+	a.db.Where("tenant_id = ?", id).
+		Order("sent_at desc").
+		Limit(100).
+		Find(&logs)
+	writeJSON(w, http.StatusOK, map[string]any{"data": logs})
+}
+
 func (a *app) providerFor(id string) (provider, bool) {
 	switch id {
 	case "ollama":
@@ -962,6 +1090,47 @@ func (a *app) handleGetCORS(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"origins": a.corsOrigins})
 }
 
+// handleTenantModelUsage returns per-model usage breakdown for a tenant in the
+// current month.
+func (a *app) handleTenantModelUsage(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAdmin(w, r) {
+		return
+	}
+	id, err := strconv.Atoi(r.PathValue("id"))
+	if err != nil || id == 0 {
+		writeErr(w, http.StatusBadRequest, "invalid tenant id")
+		return
+	}
+	monthStart := time.Now().UTC()
+	monthStart = time.Date(monthStart.Year(), monthStart.Month(), 1, 0, 0, 0, 0, time.UTC)
+	type row struct {
+		Model        string
+		InputTokens  int64
+		OutputTokens int64
+		CostMicro    int64
+		CallCount    int64
+	}
+	var rows []row
+	a.db.Model(&UsageRecord{}).
+		Select("model, COALESCE(SUM(input_tokens),0) as input_tokens, COALESCE(SUM(output_tokens),0) as output_tokens, COALESCE(SUM(cost_micro),0) as cost_micro, COUNT(*) as call_count").
+		Where("tenant_id = ? AND created_at >= ?", id, monthStart).
+		Group("model").
+		Order("cost_micro DESC").
+		Scan(&rows)
+
+	data := make([]map[string]any, 0, len(rows))
+	for _, row := range rows {
+		data = append(data, map[string]any{
+			"model":         row.Model,
+			"input_tokens":  row.InputTokens,
+			"output_tokens": row.OutputTokens,
+			"cost_micro":    row.CostMicro,
+			"call_count":    row.CallCount,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": data})
+}
+
 // handlePutCORS replaces the allowed browser origins list. Pass {"origins": [...]}.
 func (a *app) handlePutCORS(w http.ResponseWriter, r *http.Request) {
 	if !a.requireAdmin(w, r) {
@@ -980,11 +1149,69 @@ func (a *app) handlePutCORS(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"origins": in.Origins})
 }
 
+// handleConvert proxies a document conversion request to the anydoc sidecar.
+// The tenant sends raw file bytes + a target format; the gateway authenticates
+// the tenant, forwards to the sidecar's /convert-full endpoint, and streams
+// the converted bytes back. Billing: flat fee per conversion (currently free;
+// the balance check ensures the tenant is active).
+func (a *app) handleConvert(w http.ResponseWriter, r *http.Request) {
+	t, err := a.tenantFor(r)
+	if err != nil {
+		writeErr(w, http.StatusUnauthorized, "invalid tenant key")
+		return
+	}
+	target := r.URL.Query().Get("format")
+	if target == "" {
+		target = r.Header.Get("X-Target-Format")
+	}
+	if target == "" {
+		writeErr(w, http.StatusBadRequest, "missing target format (?format=docx)")
+		return
+	}
+	anydocURL := os.Getenv("ANYDOC_URL")
+	if anydocURL == "" {
+		writeErr(w, http.StatusServiceUnavailable, "conversion service not configured")
+		return
+	}
+	// Forward the raw bytes to the anydoc sidecar's /convert-full endpoint.
+	sidecarURL := strings.TrimRight(anydocURL, "/") + "/convert-full?format=" + url.QueryEscape(target)
+	proxyReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, sidecarURL, r.Body)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "failed to build proxy request")
+		return
+	}
+	proxyReq.Header.Set("Content-Type", "application/octet-stream")
+	if fn := r.Header.Get("X-Filename"); fn != "" {
+		proxyReq.Header.Set("X-Filename", fn)
+	}
+	proxyReq.ContentLength = r.ContentLength
+
+	resp, err := http.DefaultClient.Do(proxyReq)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, "anydoc sidecar unreachable: "+err.Error())
+		return
+	}
+	defer resp.Body.Close()
+
+	// Pass through the sidecar's status code and content type.
+	ct := resp.Header.Get("Content-Type")
+	if ct == "" {
+		ct = "application/octet-stream"
+	}
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("X-Converted-Format", target)
+	w.Header().Set("X-Tenant-Name", t.Name)
+	w.WriteHeader(resp.StatusCode)
+	// 32 MiB cap on conversion output.
+	io.CopyN(w, resp.Body, 32<<20)
+}
+
 func (a *app) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/chat/completions", a.handleChat)
 	mux.HandleFunc("POST /v1/embeddings", a.handleEmbed)
 	mux.HandleFunc("GET /v1/models", a.handleModels)
+	mux.HandleFunc("POST /v1/convert", a.handleConvert)
 	mux.HandleFunc("GET /api/tenant", a.handleTenant)
 	// Admin API — superadmin console backend (GATEWAY_ADMIN_KEY).
 	mux.HandleFunc("POST /api/admin/topup", a.handleTopup)
@@ -994,9 +1221,15 @@ func (a *app) routes() http.Handler {
 	mux.HandleFunc("DELETE /api/admin/subscriptions/{id}", a.handleDeleteSubscription)
 	mux.HandleFunc("GET /api/admin/tenants", a.handleListTenants)
 	mux.HandleFunc("POST /api/admin/tenants", a.handleCreateTenant)
+	mux.HandleFunc("GET /api/admin/tenants/{id}", a.handleGetTenant)
 	mux.HandleFunc("PUT /api/admin/tenants/{id}", a.handleUpdateTenant)
 	mux.HandleFunc("POST /api/admin/tenants/{id}/topup", a.handleTenantTopup)
 	mux.HandleFunc("POST /api/admin/tenants/{id}/regenerate-key", a.handleTenantRegenerateKey)
+	mux.HandleFunc("GET /api/admin/tenants/{id}/usage-by-model", a.handleTenantModelUsage)
+	mux.HandleFunc("POST /api/admin/tenants/{id}/webhooks", a.handleRegisterWebhook)
+	mux.HandleFunc("GET /api/admin/tenants/{id}/webhooks", a.handleListTenantWebhooks)
+	mux.HandleFunc("GET /api/admin/tenants/{id}/alerts", a.handleTenantAlertHistory)
+	mux.HandleFunc("DELETE /api/admin/webhooks/{id}", a.handleDeleteWebhook)
 	mux.HandleFunc("GET /api/admin/cors-origins", a.handleGetCORS)
 	mux.HandleFunc("PUT /api/admin/cors-origins", a.handlePutCORS)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {

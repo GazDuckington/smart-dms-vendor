@@ -136,6 +136,45 @@
   </main>
 </div>
 
+<!-- Tenant detail modal -->
+<div id="detailModal" style="position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:200;display:none;align-items:center;justify-content:center">
+  <div class="card" style="width:700px;max-width:95vw;max-height:90vh;overflow-y:auto">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px">
+      <h2 id="detailTenantName">Tenant Details</h2>
+      <button class="ghost" onclick="closeDetailModal()">✕</button>
+    </div>
+    <div class="tabs" style="margin-bottom:12px">
+      <button id="tabUsage" class="active" onclick="showDetailTab('usage')">Per-Model Usage</button>
+      <button id="tabWebhooks" onclick="showDetailTab('webhooks')">Webhooks</button>
+      <button id="tabAlerts" onclick="showDetailTab('alerts')">Alert History</button>
+    </div>
+    <div id="detailUsage">
+      <p class="muted">Token usage broken down by model for the current calendar month.</p>
+      <table>
+        <thead><tr><th>Model</th><th>Input tokens</th><th>Output tokens</th><th>Cost</th><th>Calls</th></tr></thead>
+        <tbody id="detailModelRows"><tr><td colspan="5" class="muted">Loading…</td></tr></tbody>
+      </table>
+    </div>
+    <div id="detailWebhooks" style="display:none">
+      <div class="form-row" style="margin-bottom:12px">
+        <input id="newWebhookUrl" placeholder="https://your-server.example.com/alert">
+        <button class="act" onclick="addWebhook()">Register webhook</button>
+      </div>
+      <table>
+        <thead><tr><th>URL</th><th>Secret</th><th>Status</th><th></th></tr></thead>
+        <tbody id="detailWebhookRows"><tr><td colspan="4" class="muted">Loading…</td></tr></tbody>
+      </table>
+      <p class="muted" style="margin-top:8px">Webhooks fire at 50%, 80%, 95% and 100% of monthly token quota. Payloads are HMAC-signed with the secret (X-Signature header).</p>
+    </div>
+    <div id="detailAlerts" style="display:none">
+      <table>
+        <thead><tr><th>Event</th><th>HTTP Status</th><th>Error</th><th>Sent at</th></tr></thead>
+        <tbody id="detailAlertRows"><tr><td colspan="4" class="muted">Loading…</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
 <!-- Tenant edit modal -->
 <div id="editModal" style="position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:100;display:none;align-items:center;justify-content:center">
   <div class="card" style="width:420px;max-width:90vw">
@@ -273,7 +312,8 @@ async function loadTenants() {
       '<div class="muted" style="margin-top:6px">out</div>' + tokenBar(u.output_tokens || 0, capOut) + "</td>" +
       '<td><strong>' + fmtMicro(t.balance_micro) + '</strong><br><span class="muted">' + fmtMicro(u.cost_micro) + " used</span></td>" +
       '<td class="right"><button class="ghost" onclick="topup(' + t.id + ')">Top up</button> ' +
-      '<button class="ghost" onclick="regenKey(' + t.id + ')">Regenerate key</button></td></tr>';
+      '<button class="ghost" onclick="regenKey(' + t.id + ')">Regenerate key</button> ' +
+      '<button class="ghost" onclick="openTenantDetails(' + t.id + ')">Details</button></td></tr>';
   }).join("");
 }
 
@@ -327,6 +367,119 @@ async function regenKey(id) {
 }
 
 let editingId = null;
+let detailId = null;
+
+function showDetailTab(name) {
+  $("tabUsage").classList.toggle("active", name === "usage");
+  $("tabWebhooks").classList.toggle("active", name === "webhooks");
+  $("tabAlerts").classList.toggle("active", name === "alerts");
+  $("detailUsage").style.display = name === "usage" ? "block" : "none";
+  $("detailWebhooks").style.display = name === "webhooks" ? "block" : "none";
+  $("detailAlerts").style.display = name === "alerts" ? "block" : "none";
+  if (name === "usage") loadDetailUsage();
+  if (name === "webhooks") loadDetailWebhooks();
+  if (name === "alerts") loadDetailAlerts();
+}
+
+async function openTenantDetails(id) {
+  detailId = id;
+  const t = tenants.find((x) => x.id === id);
+  $("detailTenantName").textContent = "Tenant: " + (t ? t.name : id);
+  $("detailModal").style.display = "flex";
+  showDetailTab("usage");
+}
+
+function closeDetailModal() {
+  $("detailModal").style.display = "none";
+  detailId = null;
+}
+
+async function loadDetailUsage() {
+  if (!detailId) return;
+  $("detailModelRows").innerHTML = '<tr><td colspan="5" class="muted">Loading…</td></tr>';
+  try {
+    const d = await api("/api/admin/tenants/" + detailId + "/usage-by-model");
+    const rows = d.data || [];
+    if (rows.length === 0) {
+      $("detailModelRows").innerHTML = '<tr><td colspan="5" class="muted">No usage recorded this month yet.</td></tr>';
+      return;
+    }
+    $("detailModelRows").innerHTML = rows.map((r) => {
+      return '<tr>' +
+        '<td><code>' + r.model + '</code></td>' +
+        '<td>' + fmtN(r.input_tokens || 0) + '</td>' +
+        '<td>' + fmtN(r.output_tokens || 0) + '</td>' +
+        '<td>' + fmtMicro(r.cost_micro || 0) + '</td>' +
+        '<td>' + (r.call_count || 0) + '</td></tr>';
+    }).join("");
+  } catch (e) {
+    $("detailModelRows").innerHTML = '<tr><td colspan="5" class="muted">Error: ' + e.message + '</td></tr>';
+  }
+}
+
+async function loadDetailWebhooks() {
+  if (!detailId) return;
+  $("detailWebhookRows").innerHTML = '<tr><td colspan="4" class="muted">Loading…</td></tr>';
+  try {
+    const d = await api("/api/admin/tenants/" + detailId + "/webhooks");
+    const rows = d.data || [];
+    if (rows.length === 0) {
+      $("detailWebhookRows").innerHTML = '<tr><td colspan="4" class="muted">No webhooks registered.</td></tr>';
+      return;
+    }
+    $("detailWebhookRows").innerHTML = rows.map((h) => {
+      return '<tr>' +
+        '<td><code class="mono">' + h.url + '</code></td>' +
+        '<td><span class="muted">— stored in DB —</span></td>' +
+        '<td>' + (h.enabled ? '<span class="badge on">enabled</span>' : '<span class="badge off">disabled</span>') + '</td>' +
+        '<td class="right"><button class="danger" onclick="delWebhook(' + h.id + ')">Delete</button></td></tr>';
+    }).join("");
+  } catch (e) {
+    $("detailWebhookRows").innerHTML = '<tr><td colspan="4" class="muted">Error: ' + e.message + '</td></tr>';
+  }
+}
+
+async function loadDetailAlerts() {
+  if (!detailId) return;
+  $("detailAlertRows").innerHTML = '<tr><td colspan="4" class="muted">Loading…</td></tr>';
+  try {
+    const d = await api("/api/admin/tenants/" + detailId + "/alerts");
+    const rows = d.data || [];
+    if (rows.length === 0) {
+      $("detailAlertRows").innerHTML = '<tr><td colspan="4" class="muted">No alert history.</td></tr>';
+      return;
+    }
+    $("detailAlertRows").innerHTML = rows.map((r) => {
+      return '<tr>' +
+        '<td><code>' + r.event + '</code></td>' +
+        '<td>' + (r.http_status || '<span class="muted">—</span>') + '</td>' +
+        '<td>' + (r.error_msg ? '<span class="muted">' + r.error_msg + '</span>' : '') + '</td>' +
+        '<td><span class="muted">' + (r.sent_at || '') + '</span></td></tr>';
+    }).join("");
+  } catch (e) {
+    $("detailAlertRows").innerHTML = '<tr><td colspan="4" class="muted">Error: ' + e.message + '</td></tr>';
+  }
+}
+
+async function addWebhook() {
+  if (!detailId) return;
+  const url = $("newWebhookUrl").value.trim();
+  if (!url) { alert("URL required"); return; }
+  try {
+    const r = await api("/api/admin/tenants/" + detailId + "/webhooks", "POST", { url });
+    if (r && r.secret) {
+      alert("Webhook registered. Secret (save now, only shown once):\n\n" + r.secret);
+    }
+    $("newWebhookUrl").value = "";
+    await loadDetailWebhooks();
+  } catch (e) { alert(e.message); }
+}
+
+async function delWebhook(id) {
+  if (!confirm("Delete webhook " + id + "?")) return;
+  await api("/api/admin/webhooks/" + id, "DELETE");
+  await loadDetailWebhooks();
+}
 
 function editTenant(id) {
   editingId = id;

@@ -1,0 +1,2 @@
+DROP TABLE IF EXISTS alert_logs;
+DROP TABLE IF EXISTS webhook_urls;

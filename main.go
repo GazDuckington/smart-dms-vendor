@@ -58,6 +58,7 @@ func main() {
 		cfg:         cfg,
 		adminKey:    adminKey,
 		corsOrigins: splitCSV(getenv("GATEWAY_CORS_ORIGINS", "")),
+		webhooks:    NewWebhookService(db),
 	}
 	port := getenv("PORT", "8091")
 	addr := ":" + port
