@@ -10,9 +10,11 @@ SHELL := /bin/bash
 
 include .env
 export
+export GOTOOLCHAIN := local
 
 GO  := go
-GOBIN_DIR := $(shell go env GOPATH)/bin
+GOPATH_VAL ?= $(shell go env GOPATH)
+GOBIN_DIR := $(if $(GOPATH_VAL),$(GOPATH_VAL)/bin,$(HOME)/go/bin)
 
 # CPU vs GPU inference. Base compose.yaml is CPU-only; setting
 # OLLAMA_GPU_ENABLED=1 in .env layers compose.gpu.yaml (nvidia device

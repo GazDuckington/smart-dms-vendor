@@ -137,8 +137,8 @@ services:
   # ---------------------------------------------------------------------------
   anydoc:
     build:
-      context: ../smart-office/anydoc-sidecar
-    image: smart-office-anydoc:latest
+      context: ./anydoc-sidecar
+    image: smart-dms-anydoc:latest
     container_name: smart-dms-ai-gateway-anydoc
     healthcheck:
       test: ["CMD", "node", "-e",
