@@ -15,8 +15,9 @@ services:
     build: .
     image: smart-dms-ai-gateway:latest
     container_name: smart-dms-ai-gateway
-    # Loopback-only: the DMS backend reaches the gateway via
-    # host.docker.internal:8091 (host-gateway), and vendor ops use the host.
+    # Published on all host interfaces so the API is reachable from elsewhere in
+    # the network — every endpoint is gated by a tenant/admin API key. Use a
+    # host firewall / security group to restrict who can reach the port.
     ports:
       - "${GATEWAY_PORT:-8091}:8091"
     environment:
@@ -29,7 +30,8 @@ services:
       - GATEWAY_DEFAULT_TENANT_BALANCE_MICRO=${GATEWAY_DEFAULT_TENANT_BALANCE_MICRO:-10000000}
       # Comma-separated browser origins allowed to call the gateway. Empty =
       # server-to-server only (browser requests without a matching origin are
-      # rejected). The DMS backend sends no Origin, so it always passes.
+      # rejected; the DMS backend sends no Origin, so it always passes). A "*"
+      # entry allows any browser origin — access is still gated by API key.
       - GATEWAY_CORS_ORIGINS=${GATEWAY_CORS_ORIGINS:-}
       # Ollama runs in this same project; reach it by service name on the
       # internal network (override to point at remote compute if needed).

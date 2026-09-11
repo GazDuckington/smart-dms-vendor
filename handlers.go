@@ -62,18 +62,23 @@ func (a *app) tenantFor(r *http.Request) (*Tenant, error) {
 // gateway. Server-to-server calls (the DMS backend) have no Origin header and
 // pass through untouched. Same-origin requests (the gateway's own admin console
 // served from this same host:port) are always allowed.
+//
+// A browser preflight (OPTIONS) never carries the X-API-Key header, so the
+// per-tenant allow-list cannot be resolved until the actual request. Preflights
+// are therefore answered generically (reflecting the origin) and the actual
+// request behind them is what originAllowed enforces.
 func (a *app) cors(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origin := r.Header.Get("Origin")
 		if origin != "" {
-			if !a.originAllowed(r, origin) {
-				writeErr(w, http.StatusForbidden, "origin not allowed")
-				return
-			}
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Vary", "Origin")
 			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-API-Key")
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+			if r.Method != http.MethodOptions && !a.originAllowed(r, origin) {
+				writeErr(w, http.StatusForbidden, "origin not allowed")
+				return
+			}
 		}
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
@@ -83,13 +88,34 @@ func (a *app) cors(next http.Handler) http.Handler {
 	})
 }
 
-// originAllowed reports whether a browser Origin may call the gateway: either
-// it is on the explicit allow-list (GATEWAY_CORS_ORIGINS) or it is same-origin
-// with the request host (the embedded admin console).
+// listAllows reports whether a CORS allow-list permits the origin: an exact
+// match or a "*" wildcard (any browser origin).
+func listAllows(list []string, origin string) bool {
+	for _, o := range list {
+		if o == "*" || o == origin {
+			return true
+		}
+	}
+	return false
+}
+
+// originAllowed reports whether a browser Origin may call the gateway. A
+// request carrying a valid tenant key is checked against that tenant's own
+// allow-list first; the global allow-list (GATEWAY_CORS_ORIGINS) still applies
+// as a fallback for the tenant and for requests sent with the admin key.
+// Same-origin requests (the embedded admin console) are always allowed.
+//
+// "*" in either list = any browser origin. Keys still gate access: the caller
+// must present a valid X-API-Key on the actual request, and CORS responses
+// never set credentials, so a third-party page cannot reuse cookies/sessions.
 func (a *app) originAllowed(r *http.Request, origin string) bool {
+	if t, err := a.tenantFor(r); err == nil && listAllows(t.AllowedOrigins, origin) {
+		return true
+	}
 	a.corsMu.RLock()
-	defer a.corsMu.RUnlock()
-	if slicesContains(a.corsOrigins, origin) {
+	globalOK := listAllows(a.corsOrigins, origin)
+	a.corsMu.RUnlock()
+	if globalOK {
 		return true
 	}
 	u, err := url.Parse(origin)
@@ -97,15 +123,6 @@ func (a *app) originAllowed(r *http.Request, origin string) bool {
 		return false
 	}
 	return u.Host == r.Host
-}
-
-func slicesContains(list []string, v string) bool {
-	for _, s := range list {
-		if s == v {
-			return true
-		}
-	}
-	return false
 }
 
 var (
@@ -520,9 +537,9 @@ func (a *app) handleModels(w http.ResponseWriter, r *http.Request) {
 	data := make([]map[string]any, 0, len(a.cfg.Models))
 	for _, m := range a.cfg.Models {
 		data = append(data, map[string]any{
-			"id":      m.ID,
-			"object":  "model",
-			"kind":    m.Kind,
+			"id":                        m.ID,
+			"object":                    "model",
+			"kind":                      m.Kind,
 			"price_per_1m_input_micro":  m.Price1MInMicro,
 			"price_per_1m_output_micro": m.Price1MOutMicro,
 		})
@@ -740,6 +757,7 @@ type tenantAdminView struct {
 	BalanceMicro   int64         `json:"balance_micro"`
 	Enabled        bool          `json:"enabled"`
 	Subscription   *Subscription `json:"subscription,omitempty"`
+	AllowedOrigins []string      `json:"allowed_origins"`
 	UsageThisMonth struct {
 		InputTokens  int64 `json:"input_tokens"`
 		OutputTokens int64 `json:"output_tokens"`
@@ -750,11 +768,12 @@ type tenantAdminView struct {
 
 func (a *app) tenantAdminViewOf(t Tenant) tenantAdminView {
 	v := tenantAdminView{
-		ID:           t.ID,
-		Name:         t.Name,
-		BalanceMicro: a.tenantBalance(&t),
-		Enabled:      t.Enabled,
-		CreatedAt:    t.CreatedAt,
+		ID:             t.ID,
+		Name:           t.Name,
+		BalanceMicro:   a.tenantBalance(&t),
+		Enabled:        t.Enabled,
+		AllowedOrigins: t.AllowedOrigins,
+		CreatedAt:      t.CreatedAt,
 	}
 	v.Subscription = a.subscriptionFor(&t)
 	in, out, cost := a.monthUsage(&t)
@@ -786,9 +805,10 @@ func (a *app) handleCreateTenant(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct {
-		Name           string `json:"name"`
-		BalanceMicro   int64  `json:"balance_micro"`
-		SubscriptionID *uint  `json:"subscription_id"`
+		Name           string   `json:"name"`
+		BalanceMicro   int64    `json:"balance_micro"`
+		SubscriptionID *uint    `json:"subscription_id"`
+		AllowedOrigins []string `json:"allowed_origins"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid body")
@@ -820,6 +840,7 @@ func (a *app) handleCreateTenant(w http.ResponseWriter, r *http.Request) {
 		Balance:        in.BalanceMicro,
 		Enabled:        true,
 		SubscriptionID: in.SubscriptionID,
+		AllowedOrigins: cleanOrigins(in.AllowedOrigins),
 	}
 	if err := a.db.Create(&t).Error; err != nil {
 		writeErr(w, http.StatusInternalServerError, "could not create tenant (key may already exist)")
@@ -841,10 +862,11 @@ func (a *app) handleUpdateTenant(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct {
-		Name           *string `json:"name"`
-		Enabled        *bool   `json:"enabled"`
-		SubscriptionID *uint   `json:"subscription_id"` // pointer-to-pointer: nil = leave, &nil = clear
-		ClearSubscription bool `json:"clear_subscription"`
+		Name              *string   `json:"name"`
+		Enabled           *bool     `json:"enabled"`
+		SubscriptionID    *uint     `json:"subscription_id"` // pointer-to-pointer: nil = leave, &nil = clear
+		ClearSubscription bool      `json:"clear_subscription"`
+		AllowedOrigins    *[]string `json:"allowed_origins"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid body")
@@ -875,6 +897,9 @@ func (a *app) handleUpdateTenant(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		updates["subscription_id"] = *in.SubscriptionID
+	}
+	if in.AllowedOrigins != nil {
+		updates["allowed_origins"] = originsJSON(cleanOrigins(*in.AllowedOrigins))
 	}
 	if len(updates) == 0 {
 		writeErr(w, http.StatusBadRequest, "no fields to update")
@@ -1149,6 +1174,113 @@ func (a *app) handlePutCORS(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"origins": in.Origins})
 }
 
+// tenantByPath loads a tenant by the {id} path value, writing a 400/404 error
+// response and returning false if the tenant cannot be resolved.
+func (a *app) tenantByPath(w http.ResponseWriter, r *http.Request) (Tenant, bool) {
+	id, err := strconv.Atoi(r.PathValue("id"))
+	if err != nil || id == 0 {
+		writeErr(w, http.StatusBadRequest, "invalid tenant id")
+		return Tenant{}, false
+	}
+	var t Tenant
+	if err := a.db.First(&t, id).Error; err != nil {
+		writeErr(w, http.StatusNotFound, "tenant not found")
+		return Tenant{}, false
+	}
+	return t, true
+}
+
+// handleGetTenantCORS returns a tenant's per-tenant browser origin allow-list.
+func (a *app) handleGetTenantCORS(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAdmin(w, r) {
+		return
+	}
+	t, ok := a.tenantByPath(w, r)
+	if !ok {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"origins":          t.AllowedOrigins,
+		"effective_origin": a.effectiveOriginFor(t),
+	})
+}
+
+// effectiveOriginFor returns the runtime effective allow-list for a tenant:
+// the tenant's list plus the global list (the merged baseline every tenant
+// inherits). Same-origin requests are always allowed and are not listed.
+func (a *app) effectiveOriginFor(t Tenant) []string {
+	a.corsMu.RLock()
+	defer a.corsMu.RUnlock()
+	return mergeUnique(t.AllowedOrigins, a.corsOrigins)
+}
+
+func mergeUnique(lists ...[]string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, list := range lists {
+		for _, o := range list {
+			if o != "" && !seen[o] {
+				seen[o] = true
+				out = append(out, o)
+			}
+		}
+	}
+	return out
+}
+
+// handlePutTenantCORS replaces a tenant's per-tenant browser origin allow-list.
+// Pass {"origins": [...]}. An empty list restores the global default.
+func (a *app) handlePutTenantCORS(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAdmin(w, r) {
+		return
+	}
+	t, ok := a.tenantByPath(w, r)
+	if !ok {
+		return
+	}
+	var in struct {
+		Origins []string `json:"origins"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid body")
+		return
+	}
+	in.Origins = cleanOrigins(in.Origins)
+	if err := a.db.Model(&t).UpdateColumn("allowed_origins", originsJSON(in.Origins)).Error; err != nil {
+		writeErr(w, http.StatusInternalServerError, "could not update tenant origins")
+		return
+	}
+	a.db.First(&t, t.ID)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"origins":          t.AllowedOrigins,
+		"effective_origin": a.effectiveOriginFor(t),
+	})
+}
+
+// cleanOrigins trims whitespace and drops empty entries so a stray blank line
+// never silently clears a tenant's allow-list.
+func cleanOrigins(list []string) []string {
+	out := make([]string, 0, len(list))
+	for _, o := range list {
+		if o = strings.TrimSpace(o); o != "" {
+			out = append(out, o)
+		}
+	}
+	return out
+}
+
+// originsJSON encodes an origin allow-list to the JSON text the column stores.
+// GORM only applies the field's json serializer on Create/Save — passing a raw
+// []string through Update/UpdateColumn writes the slice's unquoted Go text, so
+// handlers that patch the column in place marshal explicitly.
+func originsJSON(list []string) string {
+	b, err := json.Marshal(list)
+	if err != nil {
+		return "[]"
+	}
+	return string(b)
+}
+
 // handleConvert proxies a document conversion request to the anydoc sidecar.
 // The tenant sends raw file bytes + a target format; the gateway authenticates
 // the tenant, forwards to the sidecar's /convert-full endpoint, and streams
@@ -1229,6 +1361,8 @@ func (a *app) routes() http.Handler {
 	mux.HandleFunc("POST /api/admin/tenants/{id}/webhooks", a.handleRegisterWebhook)
 	mux.HandleFunc("GET /api/admin/tenants/{id}/webhooks", a.handleListTenantWebhooks)
 	mux.HandleFunc("GET /api/admin/tenants/{id}/alerts", a.handleTenantAlertHistory)
+	mux.HandleFunc("GET /api/admin/tenants/{id}/cors-origins", a.handleGetTenantCORS)
+	mux.HandleFunc("PUT /api/admin/tenants/{id}/cors-origins", a.handlePutTenantCORS)
 	mux.HandleFunc("DELETE /api/admin/webhooks/{id}", a.handleDeleteWebhook)
 	mux.HandleFunc("GET /api/admin/cors-origins", a.handleGetCORS)
 	mux.HandleFunc("PUT /api/admin/cors-origins", a.handlePutCORS)

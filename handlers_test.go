@@ -425,6 +425,190 @@ func TestSameOriginCORS(t *testing.T) {
 	}
 }
 
+func TestWildcardCORS(t *testing.T) {
+	a, tenant := testApp(t, nil)
+	a.corsOrigins = []string{"*"} // any origin allowed; key still required
+	for _, origin := range []string{"http://app.local", "http://evil.example:3000"} {
+		req := httptest.NewRequest(http.MethodGet, "/api/tenant", nil)
+		req.Host = "localhost:8091"
+		req.Header.Set("Origin", origin)
+		req.Header.Set("X-API-Key", tenant.Key)
+		w := httptest.NewRecorder()
+		a.routes().ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("origin %s status = %d", origin, w.Code)
+		}
+		if got := w.Header().Get("Access-Control-Allow-Origin"); got != origin {
+			t.Fatalf("origin %s allow-origin = %q", origin, got)
+		}
+	}
+
+	// Wildcard must NOT bypass the key requirement.
+	req := httptest.NewRequest(http.MethodGet, "/api/tenant", nil)
+	req.Host = "localhost:8091"
+	req.Header.Set("Origin", "http://app.local")
+	w := httptest.NewRecorder()
+	a.routes().ServeHTTP(w, req)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("keyless status = %d, want 401", w.Code)
+	}
+}
+
+// TestCORSPreflight verifies a browser preflight (OPTIONS) is answered even
+// though it carries no API key — the key only exists on the actual request
+// that follows, which is where origin enforcement happens.
+func TestCORSPreflight(t *testing.T) {
+	a, _ := testApp(t, nil)
+	a.corsOrigins = []string{"http://app.local"}
+	req := httptest.NewRequest(http.MethodOptions, "/api/tenant", nil)
+	req.Host = "localhost:8091"
+	req.Header.Set("Origin", "http://unlisted.example")
+	req.Header.Set("Access-Control-Request-Method", "GET")
+	w := httptest.NewRecorder()
+	a.routes().ServeHTTP(w, req)
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("preflight status = %d, want 204", w.Code)
+	}
+	if got := w.Header().Get("Access-Control-Allow-Origin"); got != "http://unlisted.example" {
+		t.Fatalf("preflight allow-origin = %q", got)
+	}
+}
+
+// setTenantOrigins writes a tenant's allowed_origins column directly, mirroring
+// the handlers' explicit JSON encoding (GORM's Update/UpdateColumn do not apply
+// the field serializer).
+func setTenantOrigins(t *testing.T, a *app, tenant *Tenant, origins []string) {
+	t.Helper()
+	b, _ := json.Marshal(origins)
+	if err := a.db.Model(tenant).UpdateColumn("allowed_origins", string(b)).Error; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestPerTenantCORS verifies that a browser origin is allowed when the tenant's
+// own allow-list (or the global list) permits it, and rejected otherwise. The
+// tenant allow-list is tied to the tenant's key: another tenant's list never
+// applies.
+func TestPerTenantCORS(t *testing.T) {
+	a, tenant := testApp(t, nil)
+	setTenantOrigins(t, a, tenant, []string{"http://app-a.local"})
+
+	cases := []struct {
+		name   string
+		origin string
+		key    string
+		want   int
+	}{
+		{"tenant-listed-origin", "http://app-a.local", tenant.Key, http.StatusOK},
+		{"tenant-other-origin", "http://app-b.local", tenant.Key, http.StatusForbidden},
+		{"global-fallback", "http://global.local", tenant.Key, http.StatusForbidden},
+	}
+	// Global list still applies as a fallback for every tenant.
+	a.corsOrigins = []string{"http://global.local"}
+	cases[2].want = http.StatusOK
+
+	for _, tc := range cases {
+		req := httptest.NewRequest(http.MethodGet, "/api/tenant", nil)
+		req.Host = "localhost:8091"
+		req.Header.Set("Origin", tc.origin)
+		if tc.key != "" {
+			req.Header.Set("X-API-Key", tc.key)
+		}
+		w := httptest.NewRecorder()
+		a.routes().ServeHTTP(w, req)
+		if w.Code != tc.want {
+			t.Fatalf("%s: status = %d, want %d", tc.name, w.Code, tc.want)
+		}
+	}
+
+	// A second tenant's allow-list must not leak to the first tenant.
+	a.db.Create(&Tenant{Name: "B", Key: "tenant-key-B", Enabled: true, AllowedOrigins: []string{"http://app-b.local"}})
+	req := httptest.NewRequest(http.MethodGet, "/api/tenant", nil)
+	req.Host = "localhost:8091"
+	req.Header.Set("Origin", "http://app-b.local")
+	req.Header.Set("X-API-Key", tenant.Key)
+	w := httptest.NewRecorder()
+	a.routes().ServeHTTP(w, req)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("leaked tenant origin status = %d, want 403", w.Code)
+	}
+
+	// Tenant-level "*" permits any origin (key still required — verified by
+	// the keyless case at the end).
+	setTenantOrigins(t, a, tenant, []string{"*"})
+	req = httptest.NewRequest(http.MethodGet, "/api/tenant", nil)
+	req.Host = "localhost:8091"
+	req.Header.Set("Origin", "http://anywhere.example")
+	req.Header.Set("X-API-Key", tenant.Key)
+	w = httptest.NewRecorder()
+	a.routes().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("tenant wildcard status = %d", w.Code)
+	}
+}
+
+// TestAdminTenantCORS verifies the GET/PUT per-tenant origin endpoints exposed
+// to the vendor console.
+func TestAdminTenantCORS(t *testing.T) {
+	a, tenant := testApp(t, nil)
+	a.corsOrigins = []string{"http://global.local"}
+
+	// Not authenticated without the admin key.
+	req := httptest.NewRequest(http.MethodPut, "/api/admin/tenants/"+itoa(tenant.ID)+"/cors-origins", nil)
+	w := httptest.NewRecorder()
+	a.routes().ServeHTTP(w, req)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("keyless admin status = %d, want 401", w.Code)
+	}
+
+	// PUT replaces the tenant list and reports the merged effective list.
+	rr := doJSON(t, a.routes(), "PUT", "/api/admin/tenants/"+itoa(tenant.ID)+"/cors-origins", "admin-key", map[string]any{
+		"origins": []string{"http://app-a.local", "", "  http://app-b.local "},
+	})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("PUT status = %d: %s", rr.Code, rr.Body.String())
+	}
+	var put struct {
+		Origins   []string `json:"origins"`
+		Effective []string `json:"effective_origin"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &put); err != nil {
+		t.Fatal(err)
+	}
+	if len(put.Origins) != 2 || put.Origins[0] != "http://app-a.local" || put.Origins[1] != "http://app-b.local" {
+		t.Fatalf("stored origins = %v", put.Origins)
+	}
+	if len(put.Effective) != 3 || put.Effective[2] != "http://global.local" {
+		t.Fatalf("effective_origin = %v", put.Effective)
+	}
+
+	// GET reflects the tenant list and effective merge.
+	rr = doJSON(t, a.routes(), "GET", "/api/admin/tenants/"+itoa(tenant.ID)+"/cors-origins", "admin-key", nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET status = %d", rr.Code)
+	}
+	var got struct {
+		Origins []string `json:"origins"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Origins) != 2 || got.Origins[0] != "http://app-a.local" {
+		t.Fatalf("GET origins = %v", got.Origins)
+	}
+
+	// The saved per-tenant list actually grants a cross-origin call.
+	req = httptest.NewRequest(http.MethodGet, "/api/tenant", nil)
+	req.Host = "localhost:8091"
+	req.Header.Set("Origin", "http://app-b.local")
+	req.Header.Set("X-API-Key", tenant.Key)
+	w = httptest.NewRecorder()
+	a.routes().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("saved origin call status = %d", w.Code)
+	}
+}
+
 func itoa(n uint) string {
 	return strconv.FormatUint(uint64(n), 10)
 }

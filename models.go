@@ -30,6 +30,9 @@ func (Subscription) TableName() string { return "subscriptions" }
 // presents on every AI call. Balance is in micro-US dollars (1e6 = $1.00) so
 // all arithmetic stays in integers. SubscriptionID points at the class that
 // dictates the tenant's monthly token allotment (nil = no class / unlimited).
+// AllowedOrigins is the tenant's own CORS allow-list: browser origins (domains
+// or IP:port) that may call the gateway while presenting THIS tenant's key.
+// The global allow-list (GATEWAY_CORS_ORIGINS) still applies as a fallback.
 type Tenant struct {
 	ID             uint          `gorm:"primaryKey" json:"id"`
 	Name           string        `gorm:"not null" json:"name"`
@@ -38,6 +41,7 @@ type Tenant struct {
 	Enabled        bool          `gorm:"not null;default:true" json:"enabled"`
 	SubscriptionID *uint         `json:"subscription_id,omitempty"`
 	Subscription   *Subscription `gorm:"foreignKey:SubscriptionID;constraint:OnDelete:SET NULL" json:"subscription,omitempty"`
+	AllowedOrigins []string      `gorm:"type:text;serializer:json" json:"allowed_origins"`
 	CreatedAt      time.Time     `json:"created_at"`
 	UpdatedAt      time.Time     `json:"updated_at"`
 }
@@ -47,14 +51,14 @@ func (Tenant) TableName() string { return "tenants" }
 // UsageRecord is one metered AI call: model, token counts and the cost it
 // consumed from the tenant balance.
 type UsageRecord struct {
-	ID          uint      `gorm:"primaryKey" json:"id"`
-	TenantID    uint      `gorm:"index;not null" json:"tenant_id"`
-	Model       string    `gorm:"not null" json:"model"`
-	Kind        string    `gorm:"not null" json:"kind"` // chat | embed
-	InputTokens int64     `gorm:"not null" json:"input_tokens"`
-	OutputTokens int64    `gorm:"not null" json:"output_tokens"`
-	CostMicro   int64     `gorm:"not null" json:"cost_micro"`
-	CreatedAt   time.Time `gorm:"index" json:"created_at"`
+	ID           uint      `gorm:"primaryKey" json:"id"`
+	TenantID     uint      `gorm:"index;not null" json:"tenant_id"`
+	Model        string    `gorm:"not null" json:"model"`
+	Kind         string    `gorm:"not null" json:"kind"` // chat | embed
+	InputTokens  int64     `gorm:"not null" json:"input_tokens"`
+	OutputTokens int64     `gorm:"not null" json:"output_tokens"`
+	CostMicro    int64     `gorm:"not null" json:"cost_micro"`
+	CreatedAt    time.Time `gorm:"index" json:"created_at"`
 }
 
 func (UsageRecord) TableName() string { return "usage_records" }

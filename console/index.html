@@ -177,7 +177,7 @@
 
 <!-- Tenant edit modal -->
 <div id="editModal" style="position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:100;display:none;align-items:center;justify-content:center">
-  <div class="card" style="width:420px;max-width:90vw">
+  <div class="card" style="width:480px;max-width:90vw">
     <h2>Edit tenant</h2>
     <div style="margin-bottom:8px">
       <label class="muted">Name</label>
@@ -187,9 +187,14 @@
       <label class="muted">Subscription class</label>
       <select id="eSub"></select>
     </div>
-    <div style="margin-bottom:12px">
+    <div style="margin-bottom:8px">
       <label class="muted">Enabled</label>
       <select id="eEnabled"><option value="true">yes</option><option value="false">no</option></select>
+    </div>
+    <div style="margin-bottom:12px">
+      <label class="muted">Allowed browser origins (this tenant, one per line)</label>
+      <textarea id="eOrigins" rows="4" style="width:100%;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px 10px;color:var(--text);font:inherit;resize:vertical" placeholder="https://app.acme.example&#10;http://192.168.1.50:3000"></textarea>
+      <p class="muted" style="margin-top:4px">Browser origins that may call the gateway carrying this tenant's key. The global list is still honored too; empty = global list + same-origin only.</p>
     </div>
     <div style="display:flex;gap:8px;justify-content:flex-end">
       <button class="ghost" onclick="closeModal()">Cancel</button>
@@ -313,6 +318,7 @@ async function loadTenants() {
       '<td><strong>' + fmtMicro(t.balance_micro) + '</strong><br><span class="muted">' + fmtMicro(u.cost_micro) + " used</span></td>" +
       '<td class="right"><button class="ghost" onclick="topup(' + t.id + ')">Top up</button> ' +
       '<button class="ghost" onclick="regenKey(' + t.id + ')">Regenerate key</button> ' +
+      '<button class="ghost" onclick="editTenant(' + t.id + ')">Edit</button> ' +
       '<button class="ghost" onclick="openTenantDetails(' + t.id + ')">Details</button></td></tr>';
   }).join("");
 }
@@ -486,6 +492,7 @@ function editTenant(id) {
   const t = tenants.find((x) => x.id === id);
   $("eName").value = t.name;
   $("eEnabled").value = String(t.enabled);
+  $("eOrigins").value = (t.allowed_origins || []).join("\n");
   const sel = $("eSub");
   sel.innerHTML = '<option value="">(none / unlimited)</option>' + subs.map((s) =>
     '<option value="' + s.id + '"' + (t.subscription && t.subscription.id === s.id ? " selected" : "") + ">" + s.name + " — " + allotmentPill(s.monthly_input_tokens) + " in / " + allotmentPill(s.monthly_output_tokens) + " out</option>").join("");
@@ -503,6 +510,8 @@ async function saveTenant() {
   const sid = $("eSub").value;
   if (sid === "") body.clear_subscription = true;
   else body.subscription_id = parseInt(sid, 10);
+  const origins = $("eOrigins").value.split("\n").map(s => s.trim()).filter(Boolean);
+  body.allowed_origins = origins;
   await api("/api/admin/tenants/" + editingId, "PUT", body);
   closeModal();
   await loadTenants();
