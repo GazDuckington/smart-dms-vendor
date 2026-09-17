@@ -44,7 +44,7 @@ func main() {
 	if !db.Migrator().HasTable(&Subscription{}) ||
 		!db.Migrator().HasTable(&Tenant{}) ||
 		!db.Migrator().HasTable(&UsageRecord{}) {
-		log.Fatal("gateway database schema missing — run `make migrate-up` in the smart-dms-ai-gateway repo first")
+		log.Fatal("gateway database schema missing — run `make migrate-up` in the smart-dms-vendor repo first")
 	}
 	seed(db)
 

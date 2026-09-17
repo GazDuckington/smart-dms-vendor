@@ -13,8 +13,8 @@
 services:
   ai-gateway:
     build: .
-    image: smart-dms-ai-gateway:latest
-    container_name: smart-dms-ai-gateway
+    image: smart-dms-vendor:latest
+    container_name: smart-dms-vendor
     # Published on all host interfaces so the API is reachable from elsewhere in
     # the network — every endpoint is gated by a tenant/admin API key. Use a
     # host firewall / security group to restrict who can reach the port.
@@ -71,7 +71,7 @@ services:
     image: postgres:17-alpine
     container_name: smart-dms-gateway-postgres
     ports:
-      - "127.0.0.1:${POSTGRES_PORT:-5433}:5432"
+      - "0.0.0.0:${POSTGRES_PORT:-5433}:5432"
     environment:
       - POSTGRES_USER=${POSTGRES_USER:?set POSTGRES_USER in .env}
       - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
@@ -92,9 +92,9 @@ services:
   # ---------------------------------------------------------------------------
   ollama:
     image: ollama/ollama:0.32.5
-    container_name: smart-dms-ai-gateway-ollama
+    container_name: smart-dms-vendor-ollama
     ports:
-      - "127.0.0.1:${OLLAMA_PORT:-11434}:11434"
+      - "${OLLAMA_PORT:-11434}:11434"
     volumes:
       - ollama-data:/root/.ollama
       - ./ollama-init.sh:/app/ollama-init.sh:ro
@@ -141,7 +141,9 @@ services:
     build:
       context: ./anydoc-sidecar
     image: smart-dms-anydoc:latest
-    container_name: smart-dms-ai-gateway-anydoc
+    container_name: smart-dms-vendor-anydoc
+    ports:
+      - "0.0.0.0:${ANYDOC_PORT:-8082}:8082"
     healthcheck:
       test: ["CMD", "node", "-e",
         "fetch('http://localhost:8082/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]

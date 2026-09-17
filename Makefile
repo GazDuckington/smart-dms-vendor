@@ -78,7 +78,7 @@ model-sync:
 	test -n "$$mods" || { echo "no ollama-provider models found in config.yaml"; exit 1; }; \
 	for m in $$mods; do \
 		echo "== pulling $$m =="; \
-		docker exec smart-dms-ai-gateway-ollama ollama pull "$$m" || exit 1; \
+		docker exec smart-dms-vendor-ollama ollama pull "$$m" || exit 1; \
 	done; \
 	$(COMPOSE) restart ai-gateway
 
