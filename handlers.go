@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"regexp"
 	"strconv"
 	"strings"
@@ -1386,6 +1387,7 @@ func (a *app) handleConvert(w http.ResponseWriter, r *http.Request) {
 
 func (a *app) routes() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/agent/edit", a.handleAgentEdit)
 	mux.HandleFunc("POST /v1/chat/completions", a.handleChat)
 	mux.HandleFunc("POST /v1/embeddings", a.handleEmbed)
 	mux.HandleFunc("GET /v1/models", a.handleModels)
@@ -1425,3 +1427,24 @@ func (a *app) routes() http.Handler {
 // meterGuard is unused until streaming mid-call checks land; kept as a signal
 // for a future pre-charge reservation.
 var _ = context.Background
+
+// Agentic document editing — runs OfficeCLI in vendor (design limit: all agent work stays here).
+func (a *app) handleAgentEdit(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	var payload struct {
+		DocPath string `json:"doc_path"`
+		Command string `json:"command"` // get | batch (JSON array of ops)
+	}
+	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil || payload.DocPath == "" {
+		http.Error(w, `{"error":"missing doc_path or command"}`, 400)
+		return
+	}
+	cmdStr := []string{"officecli", payload.Command, payload.DocPath, "--json"}
+	out, err := exec.Command(cmdStr[0], cmdStr[1:]...).Output()
+	if err != nil {
+		http.Error(w, fmt.Sprintf(`{"error":"officecli failed: %v"}`, err), 502)
+		return
+	}
+	w.WriteHeader(200)
+	w.Write(out)
+}

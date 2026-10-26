@@ -16,6 +16,8 @@ FROM alpine:3.20
 WORKDIR /app
 RUN adduser -D -u 10001 dms
 COPY --from=builder /app/ai-gateway /app/ai-gateway
+# OfficeCLI — agentic document editing (binary, no model)
+RUN curl -fsSL -o /usr/local/bin/officecli https://github.com/iOfficeAI/OfficeCLI/releases/download/1.0.158/officecli-linux-x64 && chmod +x /usr/local/bin/officecli
 COPY config.yaml /app/config.yaml
 USER dms
 EXPOSE 8091
