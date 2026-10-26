@@ -57,6 +57,7 @@ func main() {
 		db:          db,
 		cfg:         cfg,
 		adminKey:    adminKey,
+		trustedHost: strings.TrimSpace(getenv("GATEWAY_TRUSTED_HOST", "")),
 		corsOrigins: splitCSV(getenv("GATEWAY_CORS_ORIGINS", "")),
 		webhooks:    NewWebhookService(db),
 	}

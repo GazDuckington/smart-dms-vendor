@@ -3,10 +3,12 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -32,6 +34,12 @@ type app struct {
 	db          *gorm.DB
 	cfg         *Config
 	adminKey    string
+	// trustedHost is the canonical host (host:port) the gateway is served on.
+	// When set, the same-origin CORS shortcut compares the request Origin
+	// against this value instead of the client-supplied Host header, which
+	// closes a host-header-injection bypass of per-tenant origin lists. Empty
+	// means "fall back to r.Host" (dev/test default).
+	trustedHost string
 	corsMu      sync.RWMutex // guards corsOrigins
 	corsOrigins []string     // mutable; managed via admin API
 	mu          sync.Mutex   // serializes balance mutations
@@ -122,7 +130,11 @@ func (a *app) originAllowed(r *http.Request, origin string) bool {
 	if err != nil {
 		return false
 	}
-	return u.Host == r.Host
+	host := a.trustedHost
+	if host == "" {
+		host = r.Host
+	}
+	return u.Host == host
 }
 
 var (
@@ -134,7 +146,7 @@ var (
 // adminOK reports whether the request carries the vendor admin key
 // (GATEWAY_ADMIN_KEY) as X-API-Key — the credential the superadmin console uses.
 func (a *app) adminOK(r *http.Request) bool {
-	return strings.EqualFold(r.Header.Get("X-API-Key"), a.adminKey)
+	return subtle.ConstantTimeCompare([]byte(r.Header.Get("X-API-Key")), []byte(a.adminKey)) == 1
 }
 
 // monthUsage sums this tenant's token usage since the start of the current
@@ -194,27 +206,55 @@ func writeErr(w http.ResponseWriter, status int, msg string) {
 // meter charges the tenant for one call: computes cost from token counts and
 // per-model pricing, decrements the balance and appends the ledger row.
 func (a *app) meter(t *Tenant, m *ModelConfig, kind string, in, out int64) {
-	cost := (in*m.Price1MInMicro + out*m.Price1MOutMicro) / 1_000_000
-	if cost == 0 && (in > 0 || out > 0) {
-		// Free-model calls still get a ledger row for auditing.
-		cost = 0
+	raw := in*m.Price1MInMicro + out*m.Price1MOutMicro
+	cost := raw / 1_000_000
+	// Round up only when there is a non-zero price that truncated to zero, so
+	// intentionally free models (price 0) stay free while tiny paid calls still
+	// cost at least 1 micro.
+	if cost == 0 && raw > 0 {
+		cost = 1
 	}
+
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.db.Model(&Tenant{}).Where("id = ?", t.ID).
+	// Atomic conditional decrement (see note above).
+	res := a.db.Model(&Tenant{}).
+		Where("id = ? AND balance >= ?", t.ID, cost).
 		UpdateColumn("balance", gorm.Expr("balance - ?", cost))
+	charged := res.Error == nil && res.RowsAffected > 0
+	chargedCost := int64(0)
+	if charged {
+		chargedCost = cost
+	}
 	a.db.Create(&UsageRecord{
 		TenantID:     t.ID,
 		Model:        m.ID,
 		Kind:         kind,
 		InputTokens:  in,
 		OutputTokens: out,
-		CostMicro:    cost,
+		CostMicro:    chargedCost,
 	})
+	a.mu.Unlock()
 
-	if a.webhooks != nil {
-		newBalance := a.tenantBalance(t)
-		a.webhooks.CheckAndAlert(t, newBalance, 0)
+	if charged {
+		log.Printf("[meter] tenant=%d model=%s kind=%s in=%d out=%d cost_micro=%d",
+			t.ID, m.ID, kind, in, out, chargedCost)
+		// Soft output-allotment check: output tokens are only known after the
+		// call, so we cannot block here. Log when the monthly output cap is
+		// exceeded so the operator can act; the input cap remains the hard gate.
+		if sub := a.subscriptionFor(t); sub != nil && sub.MonthlyOutputTokens > 0 {
+			_, outToks, _ := a.monthUsage(t)
+			if outToks > sub.MonthlyOutputTokens {
+				log.Printf("[meter] tenant=%d exceeded monthly output allotment (%d/%d)",
+					t.ID, outToks, sub.MonthlyOutputTokens)
+			}
+		}
+		if a.webhooks != nil {
+			newBalance := a.tenantBalance(t)
+			a.webhooks.CheckAndAlert(t, newBalance, 0)
+		}
+	} else {
+		log.Printf("[meter] tenant=%d insufficient balance for cost=%d (in=%d out=%d)",
+			t.ID, cost, in, out)
 	}
 }
 
@@ -1298,6 +1338,12 @@ func (a *app) handleConvert(w http.ResponseWriter, r *http.Request) {
 	}
 	if target == "" {
 		writeErr(w, http.StatusBadRequest, "missing target format (?format=docx)")
+		return
+	}
+	// Keep conversion consistent with chat/embed: an inactive (zero-balance)
+	// tenant cannot consume compute, even though conversions are currently free.
+	if a.tenantBalance(t) <= 0 {
+		writeErr(w, http.StatusPaymentRequired, "insufficient balance")
 		return
 	}
 	anydocURL := os.Getenv("ANYDOC_URL")
