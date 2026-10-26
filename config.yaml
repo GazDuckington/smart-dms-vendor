@@ -20,6 +20,11 @@ providers:
     api_key_env: OPENAI_API_KEY
 
 models:
+  - id: qwen2.5:3b
+    kind: chat
+    provider: ollama
+    price_per_1m_input_micro: 0
+    price_per_1m_output_micro: 0
   - id: qwen2.5:7b
     kind: chat
     provider: ollama
