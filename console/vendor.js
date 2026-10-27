@@ -1,0 +1,163 @@
+(function(){
+  const escapeHtml = (s) => String(s == null ? "" : s)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#039;");
+  const fmtMicro = (n) => "$" + ((n || 0) / 1e6).toLocaleString("en-US", { maximumFractionDigits: 2 });
+  const fmtN = (n) => {
+    if (n === 0) return "0";
+    if (n >= 1e6) return (n / 1e6).toFixed(1) + "M";
+    if (n >= 1e3) return (n / 1e3).toFixed(1) + "k";
+    return String(n);
+  };
+  const allotmentPill = (v) => v > 0 ? '<span class="pill lim">' + escapeHtml(fmtN(v)) + '</span>' : '<span class="pill unlim">unlimited</span>';
+  const tokenBar = (used, cap) => {
+    if (!cap || cap <= 0) return '<span class="muted">—</span>';
+    const pct = Math.min(100, Math.round(100 * (used || 0) / cap));
+    const cls = pct >= 100 ? " full" : "";
+    return '<div class="bar"><span class="' + cls + '" style="width:' + pct + '%"></span></div><span class="muted">' + escapeHtml(fmtN(used||0)) + " / " + escapeHtml(fmtN(cap)) + "</span>";
+  };
+
+  const store = {
+    key(){ return sessionStorage.getItem("gw_admin_key") || localStorage.getItem("gw_admin_key") || ""; },
+    set(k){ sessionStorage.setItem("gw_admin_key", k); localStorage.setItem("gw_admin_key", k); },
+    clear(){ sessionStorage.removeItem("gw_admin_key"); localStorage.removeItem("gw_admin_key"); }
+  };
+
+  const $ = (id) => document.getElementById(id);
+  let subs = [];
+  let tenants = [];
+  let editingId = null;
+  let detailId = null;
+
+  async function api(path, method, body){
+    const opts = { method: method || "GET", headers: { "X-API-Key": store.key() } };
+    if(body !== undefined){ opts.headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(body); }
+    const ctrl = new AbortController();
+    const t = setTimeout(()=>ctrl.abort(), 15000);
+    opts.signal = ctrl.signal;
+    try{
+      const r = await fetch(path, opts);
+      clearTimeout(t);
+      let data = null;
+      try{ data = await r.json(); }catch(e){}
+      if(r.status === 401){ logout(); throw new Error("unauthorized"); }
+      if(!r.ok) throw new Error((data && data.error) || ("HTTP "+r.status));
+      return data;
+    }catch(e){
+      clearTimeout(t);
+      throw e;
+    }
+  }
+
+  window.login = function(){
+    store.set($("loginKey").value.trim());
+    api("/api/admin/tenants").then(()=>{
+      $("loginView").style.display="none"; $("appView").style.display="block"; refreshAll();
+    }).catch((e)=>{ store.clear(); $("loginErr").textContent="Invalid admin key: "+e.message; });
+  };
+  window.logout = function(){ store.clear(); $("appView").style.display="none"; $("loginView").style.display="block"; $("loginKey").value=""; $("loginErr").textContent=""; };
+
+  window.showTab = function(name){
+    ["tenants","subs","invoices","cors"].forEach(n=>{
+      $("tab"+(n==="tenants"?"Tenants":n==="subs"?"Subs":n==="invoices"?"Invoices":"CORS")).classList.toggle("active", n===name);
+      $("view"+(n==="tenants"?"Tenants":n==="subs"?"Subs":n==="invoices"?"Invoices":"CORS")).style.display = n===name?"block":"none";
+    });
+    if(name==="invoices") loadInvoices();
+    if(name==="cors") loadCORS();
+  };
+
+  async function loadCORS(){
+    const d = await api("/api/admin/cors-origins");
+    $("corsOrigins").value = (d.origins||[]).join("\n");
+  }
+  window.saveCORS = async function(){
+    const raw = $("corsOrigins").value.trim();
+    const origins = raw?raw.split("\n").map(s=>s.trim()).filter(Boolean):[];
+    await api("/api/admin/cors-origins","PUT",{origins});
+    alert("CORS origins saved.");
+  };
+
+  async function loadSubs(){
+    const d = await api("/api/admin/subscriptions");
+    subs = d.data||[];
+    const sel = $("tSub");
+    sel.innerHTML = '<option value="">(none / unlimited)</option>' + subs.map(s=>'<option value="'+escapeHtml(s.id)+'">'+escapeHtml(s.name)+'</option>').join("");
+    $("subRows").innerHTML = subs.map(s=>'<tr><td><strong>'+escapeHtml(s.name)+'</strong></td><td>'+allotmentPill(s.monthly_input_tokens)+'</td><td>'+allotmentPill(s.monthly_output_tokens)+'</td><td class="right"><button class="ghost" data-act="esub" data-id="'+escapeHtml(s.id)+'">Edit</button> <button class="danger" data-act="dsub" data-id="'+escapeHtml(s.id)+'">Delete</button></td></tr>').join("");
+  }
+  window.loadSubs = loadSubs;
+
+  async function loadTenants(){
+    const d = await api("/api/admin/tenants");
+    tenants = d.data||[];
+    $("tenantRows").innerHTML = tenants.map(t=>{
+      const u = t.usage_this_month||{};
+      const sub = t.subscription;
+      const capIn = sub?sub.monthly_input_tokens:0, capOut = sub?sub.monthly_output_tokens:0;
+      const on = t.enabled?'<span class="badge on">enabled</span>':'<span class="badge off">disabled</span>';
+      const subOpts = '<option value=""'+(!sub?" selected":"")+'>(none)</option>'+subs.map(s=>'<option value="'+escapeHtml(s.id)+'"'+(sub&&sub.id===s.id?" selected":"")+'>'+escapeHtml(s.name)+'</option>').join("");
+      return '<tr><td><strong>'+escapeHtml(t.name)+'</strong><br>'+on+'</td><td><select style="width:auto;padding:4px 6px;font-size:12px" data-act="csub" data-id="'+escapeHtml(t.id)+'">'+subOpts+'</select></td><td><div class="muted">in</div>'+tokenBar(u.input_tokens,capIn)+'<div class="muted" style="margin-top:6px">out</div>'+tokenBar(u.output_tokens,capOut)+'</td><td><strong>'+escapeHtml(fmtMicro(t.balance_micro))+'</strong><br><span class="muted">'+escapeHtml(fmtMicro(u.cost_micro))+' used</span></td><td class="right"><button class="ghost" data-act="top" data-id="'+escapeHtml(t.id)+'">Top up</button> <button class="ghost" data-act="regen" data-id="'+escapeHtml(t.id)+'">Regenerate key</button> <button class="ghost" data-act="edit" data-id="'+escapeHtml(t.id)+'">Edit</button> <button class="ghost" data-act="detail" data-id="'+escapeHtml(t.id)+'">Details</button></td></tr>';
+    }).join("");
+  }
+  window.loadTenants = loadTenants;
+
+  window.createTenant = async function(){
+    const name = $("tName").value.trim(); if(!name){alert("name required");return;}
+    const body = {name, balance_micro: parseInt($("tBalance").value||"0",10)};
+    const sid = parseInt($("tSub").value,10); if(sid) body.subscription_id = sid;
+    const r = await api("/api/admin/tenants","POST",body);
+    $("tName").value=""; $("newKeyValue").textContent = r.key||"(no key returned)"; $("newKeyBanner").style.display="block"; await loadTenants();
+  };
+  window.createSub = async function(){
+    const name = $("sName").value.trim(); if(!name){alert("name required");return;}
+    await api("/api/admin/subscriptions","POST",{name, monthly_input_tokens:parseInt($("sIn").value||"0",10), monthly_output_tokens:parseInt($("sOut").value||"0",10)});
+    $("sName").value=""; await refreshAll();
+  };
+
+  function refreshAll(){ loadSubs().then(loadTenants); }
+  window.refreshAll = refreshAll;
+
+  document.addEventListener("click", (e)=>{
+    const btn = e.target.closest("button[data-act]");
+    if(!btn) return;
+    const act = btn.dataset.act, id = parseInt(btn.dataset.id,10);
+    if(act==="top") topup(id);
+    if(act==="regen") regenKey(id);
+    if(act==="edit") editTenant(id);
+    if(act==="detail") openTenantDetails(id);
+    if(act==="esub") editSub(id);
+    if(act==="dsub") delSub(id);
+  });
+  document.addEventListener("change", (e)=>{
+    const sel = e.target.closest("select[data-act='csub']");
+    if(sel){ changeTenantSub(parseInt(sel.dataset.id,10), sel.value); }
+  });
+
+  async function changeTenantSub(id,val){ const body = val===""?{clear_subscription:true}:{subscription_id:parseInt(val,10)}; try{await api("/api/admin/tenants/"+id,"PUT",body); await loadTenants();}catch(ex){alert(ex.message);} }
+  function topup(id){ const t=tenants.find(x=>x.id===id); const amt=prompt("Top up "+(t?t.name:id)+" by (micro-USD):","1000000"); if(amt===null)return; api("/api/admin/tenants/"+id+"/topup","POST",{amount_micro:parseInt(amt,10)}).then(loadTenants).catch(ex=>alert(ex.message)); }
+  async function regenKey(id){ const t=tenants.find(x=>x.id===id); if(!confirm("Regenerate API key for "+(t?t.name:id)+"?"))return; const r=await api("/api/admin/tenants/"+id+"/regenerate-key","POST"); $("newKeyValue").textContent=r.key||"(no key returned)"; $("newKeyBanner").style.display="block"; }
+  function editTenant(id){ editingId=id; const t=tenants.find(x=>x.id===id); $("eName").value=t.name; $("eEnabled").value=String(t.enabled); $("eOrigins").value=(t.allowed_origins||[]).join("\n"); const sel=$("eSub"); sel.innerHTML='<option value="">(none / unlimited)</option>'+subs.map(s=>'<option value="'+escapeHtml(s.id)+'"'+(t.subscription&&t.subscription.id===s.id?" selected":"")+'>'+escapeHtml(s.name)+'</option>').join(""); $("editModal").classList.add("open"); }
+  window.closeModal = function(){ $("editModal").classList.remove("open"); editingId=null; };
+  window.saveTenant = async function(){ if(!editingId)return; const body={name:$("eName").value.trim(),enabled:$("eEnabled").value==="true"}; const sid=$("eSub").value; if(sid==="") body.clear_subscription=true; else body.subscription_id=parseInt(sid,10); body.allowed_origins=$("eOrigins").value.split("\n").map(s=>s.trim()).filter(Boolean); await api("/api/admin/tenants/"+editingId,"PUT",body); closeModal(); await loadTenants(); };
+  function editSub(id){ const s=subs.find(x=>x.id===id); $("eSubName").value=s.name; $("eSubIn").value=s.monthly_input_tokens; $("eSubOut").value=s.monthly_output_tokens; editingId=id; $("editSubModal").classList.add("open"); }
+  window.closeSubModal = function(){ $("editSubModal").classList.remove("open"); editingId=null; };
+  window.saveSub = function(){ if(!editingId)return; api("/api/admin/subscriptions/"+editingId,"PUT",{name:$("eSubName").value.trim(),monthly_input_tokens:parseInt($("eSubIn").value,10)||0,monthly_output_tokens:parseInt($("eSubOut").value,10)||0}).then(()=>{closeSubModal();refreshAll();}).catch(ex=>alert(ex.message)); };
+  async function delSub(id){ if(!confirm("Delete subscription class "+id+"?"))return; await api("/api/admin/subscriptions/"+id,"DELETE"); await refreshAll(); }
+
+  window.showDetailTab = function(name){ ["usage","webhooks","alerts"].forEach(n=>{$("tab"+n.charAt(0).toUpperCase()+n.slice(1)).classList.toggle("active",n===name); $("detail"+n.charAt(0).toUpperCase()+n.slice(1)).style.display=n===name?"block":"none";}); if(name==="usage") loadDetailUsage(); if(name==="webhooks") loadDetailWebhooks(); if(name==="alerts") loadDetailAlerts(); };
+  window.openTenantDetails = async function(id){ detailId=id; const t=tenants.find(x=>x.id===id); $("detailTenantName").textContent="Tenant: "+(t?t.name:id); $("detailModal").classList.add("open"); showDetailTab("usage"); };
+  window.closeDetailModal = function(){ $("detailModal").classList.remove("open"); detailId=null; };
+  async function loadDetailUsage(){ if(!detailId)return; $("detailModelRows").innerHTML='<tr><td colspan="5" class="muted">Loading…</td></tr>'; try{const d=await api("/api/admin/tenants/"+detailId+"/usage-by-model"); const rows=d.data||[]; if(rows.length===0){$("detailModelRows").innerHTML='<tr><td colspan="5" class="muted">No usage recorded this month yet.</td></tr>';return;} $("detailModelRows").innerHTML=rows.map(r=>'<tr><td><code>'+escapeHtml(r.model)+'</code></td><td>'+escapeHtml(fmtN(r.input_tokens||0))+'</td><td>'+escapeHtml(fmtN(r.output_tokens||0))+'</td><td>'+escapeHtml(fmtMicro(r.cost_micro||0))+'</td><td>'+escapeHtml(r.call_count||0)+'</td></tr>').join("");}catch(e){$("detailModelRows").innerHTML='<tr><td colspan="5" class="muted">Error: '+escapeHtml(e.message)+'</td></tr>';} }
+  async function loadDetailWebhooks(){ if(!detailId)return; $("detailWebhookRows").innerHTML='<tr><td colspan="4" class="muted">Loading…</td></tr>'; try{const d=await api("/api/admin/tenants/"+detailId+"/webhooks"); const rows=d.data||[]; if(rows.length===0){$("detailWebhookRows").innerHTML='<tr><td colspan="4" class="muted">No webhooks registered.</td></tr>';return;} $("detailWebhookRows").innerHTML=rows.map(h=>'<tr><td><code class="mono">'+escapeHtml(h.url)+'</code></td><td><span class="muted">— stored in DB —</span></td><td>'+(h.enabled?'<span class="badge on">enabled</span>':'<span class="badge off">disabled</span>')+'</td><td class="right"><button class="danger" data-act="dwh" data-id="'+escapeHtml(h.id)+'">Delete</button></td></tr>').join("");}catch(e){$("detailWebhookRows").innerHTML='<tr><td colspan="4" class="muted">Error: '+escapeHtml(e.message)+'</td></tr>';} }
+  async function loadDetailAlerts(){ if(!detailId)return; $("detailAlertRows").innerHTML='<tr><td colspan="4" class="muted">Loading…</td></tr>'; try{const d=await api("/api/admin/tenants/"+detailId+"/alerts"); const rows=d.data||[]; if(rows.length===0){$("detailAlertRows").innerHTML='<tr><td colspan="4" class="muted">No alert history.</td></tr>';return;} $("detailAlertRows").innerHTML=rows.map(r=>'<tr><td><code>'+escapeHtml(r.event)+'</code></td><td>'+(r.http_status?escapeHtml(r.http_status):'<span class="muted">—</span>')+'</td><td>'+(r.error_msg?'<span class="muted">'+escapeHtml(r.error_msg)+'</span>':'')+'</td><td><span class="muted">'+escapeHtml(r.sent_at||'')+'</span></td></tr>').join("");}catch(e){$("detailAlertRows").innerHTML='<tr><td colspan="4" class="muted">Error: '+escapeHtml(e.message)+'</td></tr>';} }
+  window.addWebhook = async function(){ if(!detailId)return; const url=$("newWebhookUrl").value.trim(); if(!url){alert("URL required");return;} try{const r=await api("/api/admin/tenants/"+detailId+"/webhooks","POST",{url}); if(r&&r.secret) alert("Webhook registered. Secret (save now):\n\n"+r.secret); $("newWebhookUrl").value=""; await loadDetailWebhooks();}catch(e){alert(e.message);} };
+  document.addEventListener("click",(e)=>{const btn=e.target.closest("button[data-act='dwh']"); if(btn){ const id=parseInt(btn.dataset.id,10); if(confirm("Delete webhook "+id+"?")) api("/api/admin/webhooks/"+id,"DELETE").then(loadDetailWebhooks).catch(ex=>alert(ex.message)); }});
+
+  if(store.key()){
+    api("/api/admin/tenants").then(()=>{
+      $("loginView").style.display="none"; $("appView").style.display="block"; refreshAll();
+    }).catch(()=>{ store.clear(); });
+  }
+})();

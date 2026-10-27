@@ -1,591 +1,168 @@
 <!doctype html>
 <html lang="en">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>AI Gateway — Superadmin Console</title>
-<style>
-  :root{
-    --bg:#0f172a; --panel:#1e293b; --panel2:#273449; --line:#334155;
-    --text:#e2e8f0; --muted:#94a3b8; --accent:#38bdf8; --good:#4ade80; --bad:#f87171;
-  }
-  *{box-sizing:border-box}
-  body{margin:0;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--bg);color:var(--text);font-size:14px}
-  header{display:flex;align-items:center;justify-content:space-between;padding:14px 20px;border-bottom:1px solid var(--line)}
-  header h1{font-size:15px;margin:0;color:var(--accent)}
-  header .sub{color:var(--muted);font-size:12px}
-  main{max-width:1100px;margin:0 auto;padding:20px}
-  .tabs{display:flex;gap:8px;margin-bottom:16px}
-  .tabs button{background:var(--panel);color:var(--text);border:1px solid var(--line);padding:8px 14px;border-radius:8px;cursor:pointer}
-  .tabs button.active{background:var(--accent);color:#082f49;border-color:var(--accent);font-weight:600}
-  .card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:16px}
-  .card h2{margin:0 0 12px;font-size:13px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted)}
-  table{width:100%;border-collapse:collapse}
-  th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line);vertical-align:top}
-  th{color:var(--muted);font-size:12px;font-weight:600}
-  input,select,button{font:inherit;color:var(--text)}
-  input,select{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px 10px;width:100%}
-  button.act{background:var(--accent);color:#082f49;border:none;border-radius:8px;padding:8px 12px;cursor:pointer;font-weight:600}
-  button.ghost{background:transparent;border:1px solid var(--line);border-radius:8px;padding:6px 10px;cursor:pointer}
-  button.ghost:hover{border-color:var(--accent)}
-  button.danger{background:transparent;border:1px solid var(--bad);color:var(--bad);border-radius:8px;padding:6px 10px;cursor:pointer}
-  .form-row{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px;margin-bottom:8px}
-  .badge{display:inline-block;background:var(--panel2);border:1px solid var(--line);border-radius:999px;padding:2px 8px;font-size:12px;color:var(--muted)}
-  .badge.on{color:var(--good);border-color:var(--good)}
-  .badge.off{color:var(--bad);border-color:var(--bad)}
-  .muted{color:var(--muted);font-size:12px}
-  .right{text-align:right}
-  .login{max-width:420px;margin:80px auto}
-  .login .card{padding:28px}
-  .login h2{color:var(--accent);font-size:16px;text-transform:none;letter-spacing:0}
-  #loginErr{color:var(--bad);font-size:12px;min-height:16px}
-  .mono{word-break:break-all}
-  .copy{cursor:pointer;text-decoration:underline dotted;color:var(--accent)}
-  .pill{display:inline-block;padding:1px 8px;border-radius:6px;font-size:12px}
-  .pill.unlim{background:var(--panel2);color:var(--muted)}
-  .pill.lim{background:#0c4a6e;color:#7dd3fc}
-  .bar{height:6px;background:var(--panel2);border-radius:4px;overflow:hidden;margin-top:3px;min-width:70px}
-  .bar > span{display:block;height:100%;background:var(--accent)}
-  .bar > span.full{background:var(--bad)}
-</style>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AI Gateway — Superadmin Console</title>
+  <link rel="stylesheet" href="vendor.css">
 </head>
 <body>
-<div id="loginView" class="login">
-  <div class="card">
-    <h2>AI Gateway Console</h2>
-    <p class="muted">Vendor superadmin. Enter the gateway admin key (GATEWAY_ADMIN_KEY) to manage subscription classes and tenant token allotments.</p>
-    <input id="loginKey" type="password" placeholder="GATEWAY_ADMIN_KEY" autocomplete="off">
-    <p id="loginErr"></p>
-    <button class="act" style="width:100%" onclick="login()">Unlock</button>
-  </div>
-</div>
-
-<div id="appView" style="display:none">
-  <header>
-    <div>
-      <h1>AI Gateway · Superadmin Console</h1>
-      <div class="sub">Subscription classes dictate monthly token allotments per smart-office tenant.</div>
-    </div>
-    <button class="ghost" onclick="logout()">Lock</button>
-  </header>
-  <main>
-    <div class="tabs">
-      <button id="tabTenants" class="active" onclick="showTab('tenants')">Tenants</button>
-      <button id="tabSubs" onclick="showTab('subs')">Subscription classes</button>
-      <button id="tabInvoices" onclick="showTab('invoices')">Invoices</button>
-      <button id="tabCORS" onclick="showTab('cors')">CORS</button>
-    </div>
-
-    <section id="viewTenants">
-      <div class="card">
-        <h2>Provision tenant</h2>
-        <div class="form-row">
-          <input id="tName" placeholder="Name (e.g. Acme Corp)">
-          <input id="tBalance" type="number" placeholder="Initial balance (micro-USD)" value="10000000">
-          <select id="tSub"></select>
-          <button class="act" onclick="createTenant()">Create</button>
-        </div>
-        <p class="muted">The gateway generates a unique API key. Copy it and share it with the tenant via a secure channel (email, encrypted message, etc.).</p>
-      </div>
-      <div id="newKeyBanner" class="card" style="display:none;border-color:var(--good)">
-        <h2 style="color:var(--good)">Tenant created — share this key securely</h2>
-        <div style="display:flex;align-items:center;gap:8px">
-          <code id="newKeyValue" class="mono" style="font-size:15px;flex:1"></code>
-          <button class="ghost" onclick="copyText($('newKeyValue').textContent).then(()=>{this.textContent='Copied!'})">Copy</button>
-          <button class="ghost" onclick="$('newKeyBanner').style.display='none'">Dismiss</button>
-        </div>
-      </div>
-      <div class="card">
-        <h2>Tenants</h2>
-        <table>
-          <thead><tr><th>Tenant</th><th>Subscription</th><th>Tokens this month</th><th>Balance</th><th></th></tr></thead>
-          <tbody id="tenantRows"></tbody>
-        </table>
-      </div>
-    </section>
-
-    <section id="viewSubs" style="display:none">
-      <div class="card">
-        <h2>Add subscription class</h2>
-        <div class="form-row">
-          <input id="sName" placeholder="Name (e.g. Pro)">
-          <input id="sIn" type="number" placeholder="Monthly input tokens (0 = unlimited)" value="0">
-          <input id="sOut" type="number" placeholder="Monthly output tokens (0 = unlimited)" value="0">
-          <button class="act" onclick="createSub()">Create</button>
-        </div>
-        <p class="muted">0 = unlimited. The gateway enforces the monthly input allotment (429) and reports both against current usage.</p>
-      </div>
-      <div class="card">
-        <h2>Subscription classes</h2>
-        <table>
-          <thead><tr><th>Class</th><th>Input / month</th><th>Output / month</th><th></th></tr></thead>
-          <tbody id="subRows"></tbody>
-        </table>
-      </div>
-    </section>
-
-    <section id="viewInvoices" style="display:none">
-      <div class="card">
-        <h2>Usage & Invoices</h2>
-        <p class="muted">Monthly token usage is enforced at the gateway. Invoices are generated from usage_records; payment is handled via operator top-up.</p>
-        <div class="form-row" style="margin-top:8px">
-          <button class="act" onclick="loadInvoices()">Refresh usage</button>
-        </div>
-        <table>
-          <thead><tr><th>Tenant</th><th>Model</th><th>Input tokens</th><th>Output tokens</th><th>Cost (micro)</th><th>Calls</th></tr></thead>
-          <tbody id="invoiceRows"><tr><td colspan="6" class="muted">Click Refresh to load usage.</td></tr></tbody>
-        </table>
-      </div>
-    </section>
-
-    <section id="viewCORS" style="display:none">
-      <div class="card">
-        <h2>Allowed browser origins</h2>
-        <p class="muted">Browser origins listed here may call the gateway API cross-origin. Same-origin requests (the console at this URL) always work. Server-to-server calls (DMS backend) have no Origin header and are always allowed.</p>
-        <div style="margin:12px 0">
-          <textarea id="corsOrigins" rows="4" style="width:100%;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px 10px;color:var(--text);font:inherit;resize:vertical" placeholder="https://example.com&#10;http://localhost:3000"></textarea>
-        </div>
-        <button class="act" onclick="saveCORS()">Save origins</button>
-      </div>
-    </section>
-  </main>
-</div>
-
-<div id="editSubModal" style="position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:100;display:none;align-items:center;justify-content:center">
-  <div class="card" style="width:700px;max-width:95vw;max-height:90vh;overflow-y:auto">
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px">
-      <h2>Edit Subscription</h2>
-      <button class="ghost" onclick="closeSubModal()">✕</button>
-    </div>
-    <div class="form-row">
-      <input id="eSubName" placeholder="Class name">
-      <input id="eSubIn" type="number" placeholder="Monthly input tokens (0 = unlimited)">
-      <input id="eSubOut" type="number" placeholder="Monthly output tokens (0 = unlimited)">
-      <button class="act" onclick="saveSub()">Save</button>
-    </div>
-    <p class="muted">0 = unlimited. The gateway enforces the monthly input allotment (429).</p>
-  </div>
-</div>
-
-<!-- Tenant detail modal -->
-<div id="detailModal" style="position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:200;display:none;align-items:center;justify-content:center">
-  <div class="card" style="width:700px;max-width:95vw;max-height:90vh;overflow-y:auto">
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px">
-      <h2 id="detailTenantName">Tenant Details</h2>
-      <button class="ghost" onclick="closeDetailModal()">✕</button>
-    </div>
-    <div class="tabs" style="margin-bottom:12px">
-      <button id="tabUsage" class="active" onclick="showDetailTab('usage')">Per-Model Usage</button>
-      <button id="tabWebhooks" onclick="showDetailTab('webhooks')">Webhooks</button>
-      <button id="tabAlerts" onclick="showDetailTab('alerts')">Alert History</button>
-    </div>
-    <div id="detailUsage">
-      <p class="muted">Token usage broken down by model for the current calendar month.</p>
-      <table>
-        <thead><tr><th>Model</th><th>Input tokens</th><th>Output tokens</th><th>Cost</th><th>Calls</th></tr></thead>
-        <tbody id="detailModelRows"><tr><td colspan="5" class="muted">Loading…</td></tr></tbody>
-      </table>
-    </div>
-    <div id="detailWebhooks" style="display:none">
-      <div class="form-row" style="margin-bottom:12px">
-        <input id="newWebhookUrl" placeholder="https://your-server.example.com/alert">
-        <button class="act" onclick="addWebhook()">Register webhook</button>
-      </div>
-      <table>
-        <thead><tr><th>URL</th><th>Secret</th><th>Status</th><th></th></tr></thead>
-        <tbody id="detailWebhookRows"><tr><td colspan="4" class="muted">Loading…</td></tr></tbody>
-      </table>
-      <p class="muted" style="margin-top:8px">Webhooks fire at 50%, 80%, 95% and 100% of monthly token quota. Payloads are HMAC-signed with the secret (X-Signature header).</p>
-    </div>
-    <div id="detailAlerts" style="display:none">
-      <table>
-        <thead><tr><th>Event</th><th>HTTP Status</th><th>Error</th><th>Sent at</th></tr></thead>
-        <tbody id="detailAlertRows"><tr><td colspan="4" class="muted">Loading…</td></tr></tbody>
-      </table>
+  <div id="loginView" class="login">
+    <div class="card">
+      <h2>AI Gateway Console</h2>
+      <p class="muted">Vendor superadmin. Enter the gateway admin key (GATEWAY_ADMIN_KEY) to manage subscription classes and tenant token allotments.</p>
+      <input id="loginKey" type="password" placeholder="GATEWAY_ADMIN_KEY" autocomplete="off">
+      <p id="loginErr"></p>
+      <button class="act" style="width:100%" onclick="login()">Unlock</button>
     </div>
   </div>
-</div>
 
-<!-- Tenant edit modal -->
-<div id="editModal" style="position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:100;display:none;align-items:center;justify-content:center">
-  <div class="card" style="width:480px;max-width:90vw">
-    <h2>Edit tenant</h2>
-    <div style="margin-bottom:8px">
-      <label class="muted">Name</label>
-      <input id="eName">
-    </div>
-    <div style="margin-bottom:8px">
-      <label class="muted">Subscription class</label>
-      <select id="eSub"></select>
-    </div>
-    <div style="margin-bottom:8px">
-      <label class="muted">Enabled</label>
-      <select id="eEnabled"><option value="true">yes</option><option value="false">no</option></select>
-    </div>
-    <div style="margin-bottom:12px">
-      <label class="muted">Allowed browser origins (this tenant, one per line)</label>
-      <textarea id="eOrigins" rows="4" style="width:100%;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px 10px;color:var(--text);font:inherit;resize:vertical" placeholder="https://app.acme.example&#10;http://192.168.1.50:3000"></textarea>
-      <p class="muted" style="margin-top:4px">Browser origins that may call the gateway carrying this tenant's key. The global list is still honored too; empty = global list + same-origin only.</p>
-    </div>
-    <div style="display:flex;gap:8px;justify-content:flex-end">
-      <button class="ghost" onclick="closeModal()">Cancel</button>
-      <button class="act" onclick="saveTenant()">Save</button>
+  <div id="appView" style="display:none">
+    <header>
+      <div>
+        <h1>AI Gateway · Superadmin Console</h1>
+        <div class="sub">Subscription classes dictate monthly token allotments per smart-office tenant.</div>
+      </div>
+      <button class="ghost" onclick="logout()">Lock</button>
+    </header>
+    <main>
+      <nav class="tabs" aria-label="Console tabs">
+        <button id="tabTenants" class="active" onclick="showTab('tenants')">Tenants</button>
+        <button id="tabSubs" onclick="showTab('subs')">Subscription classes</button>
+        <button id="tabInvoices" onclick="showTab('invoices')">Invoices</button>
+        <button id="tabCORS" onclick="showTab('cors')">CORS</button>
+      </nav>
+
+      <section id="viewTenants">
+        <div class="card">
+          <h2>Provision tenant</h2>
+          <div class="form-row">
+            <input id="tName" placeholder="Name (e.g. Acme Corp)">
+            <input id="tBalance" type="number" placeholder="Initial balance (micro-USD)" value="10000000">
+            <select id="tSub"></select>
+            <button class="act" onclick="createTenant()">Create</button>
+          </div>
+          <p class="muted">The gateway generates a unique API key. Copy it and share it with the tenant via a secure channel.</p>
+        </div>
+        <div id="newKeyBanner" class="card" style="display:none;border-color:var(--good)">
+          <h2 style="color:var(--good)">Tenant created — share this key securely</h2>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <code id="newKeyValue" class="mono" style="font-size:15px;flex:1;min-width:200px"></code>
+            <button class="ghost" onclick="navigator.clipboard.writeText(document.getElementById('newKeyValue').textContent).then(()=>{this.textContent='Copied!';setTimeout(()=>this.textContent='Copy',1000)})">Copy</button>
+            <button class="ghost" onclick="document.getElementById('newKeyBanner').style.display='none'">Dismiss</button>
+          </div>
+        </div>
+        <div class="card">
+          <h2>Tenants</h2>
+          <div style="overflow-x:auto">
+            <table>
+              <thead><tr><th>Tenant</th><th>Subscription</th><th>Tokens this month</th><th>Balance</th><th></th></tr></thead>
+              <tbody id="tenantRows"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section id="viewSubs" style="display:none">
+        <div class="card">
+          <h2>Add subscription class</h2>
+          <div class="form-row">
+            <input id="sName" placeholder="Name (e.g. Pro)">
+            <input id="sIn" type="number" placeholder="Monthly input tokens (0 = unlimited)" value="0">
+            <input id="sOut" type="number" placeholder="Monthly output tokens (0 = unlimited)" value="0">
+            <button class="act" onclick="createSub()">Create</button>
+          </div>
+          <p class="muted">0 = unlimited. The gateway enforces monthly limits.</p>
+        </div>
+        <div class="card">
+          <h2>Subscription classes</h2>
+          <table>
+            <thead><tr><th>Class</th><th>Input / month</th><th>Output / month</th><th></th></tr></thead>
+            <tbody id="subRows"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="viewInvoices" style="display:none">
+        <div class="card">
+          <h2>Usage & Invoices</h2>
+          <p class="muted">Usage tracked per tenant/model; billing reconciled by operator.</p>
+          <div class="form-row" style="margin-top:8px">
+            <button class="act" onclick="loadInvoices()">Refresh usage</button>
+          </div>
+          <table>
+            <thead><tr><th>Tenant</th><th>Model</th><th>Input tokens</th><th>Output tokens</th><th>Cost (micro)</th><th>Calls</th></tr></thead>
+            <tbody id="invoiceRows"><tr><td colspan="6" class="muted">Click Refresh to load usage.</td></tr></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="viewCORS" style="display:none">
+        <div class="card">
+          <h2>Allowed browser origins</h2>
+          <p class="muted">Browser origins listed here may call the gateway cross-origin. Server-to-server calls are always allowed.</p>
+          <div style="margin:12px 0">
+            <textarea id="corsOrigins" rows="4" placeholder="https://example.com&#10;http://localhost:3000"></textarea>
+          </div>
+          <button class="act" onclick="saveCORS()">Save origins</button>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div id="editSubModal" class="modal">
+    <div class="card">
+      <div class="modal-header"><h2>Edit Subscription</h2><button class="ghost" onclick="closeSubModal()">✕</button></div>
+      <div class="form-row">
+        <input id="eSubName" placeholder="Class name">
+        <input id="eSubIn" type="number" placeholder="Monthly input tokens (0 = unlimited)">
+        <input id="eSubOut" type="number" placeholder="Monthly output tokens (0 = unlimited)">
+        <button class="act" onclick="saveSub()">Save</button>
+      </div>
+      <p class="muted">0 = unlimited.</p>
     </div>
   </div>
-</div>
 
-<script>
-let subs = [];
-let tenants = [];
-const $ = (id) => document.getElementById(id);
+  <div id="detailModal" class="modal">
+    <div class="card">
+      <div class="modal-header"><h2 id="detailTenantName">Tenant Details</h2><button class="ghost" onclick="closeDetailModal()">✕</button></div>
+      <div class="tabs" style="margin-bottom:12px">
+        <button id="tabUsage" class="active" onclick="showDetailTab('usage')">Per-Model Usage</button>
+        <button id="tabWebhooks" onclick="showDetailTab('webhooks')">Webhooks</button>
+        <button id="tabAlerts" onclick="showDetailTab('alerts')">Alert History</button>
+      </div>
+      <div id="detailUsage">
+        <p class="muted">Token usage broken down by model for the current calendar month.</p>
+        <table><thead><tr><th>Model</th><th>Input tokens</th><th>Output tokens</th><th>Cost</th><th>Calls</th></tr></thead><tbody id="detailModelRows"><tr><td colspan="5" class="muted">Loading…</td></tr></tbody></table>
+      </div>
+      <div id="detailWebhooks" style="display:none">
+        <div class="form-row" style="margin-bottom:12px">
+          <input id="newWebhookUrl" placeholder="https://your-server.example.com/alert">
+          <button class="act" onclick="addWebhook()">Register webhook</button>
+        </div>
+        <table><thead><tr><th>URL</th><th>Secret</th><th>Status</th><th></th></tr></thead><tbody id="detailWebhookRows"><tr><td colspan="4" class="muted">Loading…</td></tr></tbody></table>
+        <p class="muted" style="margin-top:8px">Webhooks are HMAC-signed with the secret.</p>
+      </div>
+      <div id="detailAlerts" style="display:none">
+        <table><thead><tr><th>Event</th><th>HTTP Status</th><th>Error</th><th>Sent at</th></tr></thead><tbody id="detailAlertRows"><tr><td colspan="4" class="muted">Loading…</td></tr></tbody></table>
+      </div>
+    </div>
+  </div>
 
-function key() { return localStorage.getItem("gw_admin_key") || ""; }
-function setKey(k) { localStorage.setItem("gw_admin_key", k); }
+  <div id="editModal" class="modal">
+    <div class="card narrow">
+      <div class="modal-header"><h2>Edit tenant</h2><button class="ghost" onclick="closeModal()">✕</button></div>
+      <div style="margin-bottom:8px"><label class="muted">Name</label><input id="eName"></div>
+      <div style="margin-bottom:8px"><label class="muted">Subscription class</label><select id="eSub"></select></div>
+      <div style="margin-bottom:8px"><label class="muted">Enabled</label><select id="eEnabled"><option value="true">yes</option><option value="false">no</option></select></div>
+      <div style="margin-bottom:12px"><label class="muted">Allowed browser origins (one per line)</label><textarea id="eOrigins" rows="4"></textarea></div>
+      <div style="display:flex;gap:8px;justify-content:flex-end">
+        <button class="ghost" onclick="closeModal()">Cancel</button>
+        <button class="act" onclick="saveTenant()">Save</button>
+      </div>
+    </div>
+  </div>
 
-async function api(path, method, body) {
-  const opts = { method: method || "GET", headers: { "X-API-Key": key() } };
-  if (body !== undefined) { opts.headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(body); }
-  const r = await fetch(path, opts);
-  let data = null;
-  try { data = await r.json(); } catch (e) {}
-  if (r.status === 401) { logout(); throw new Error("unauthorized"); }
-  if (!r.ok) throw new Error((data && data.error) || ("HTTP " + r.status));
-  return data;
-}
-
-function fmtMicro(n) {
-  const v = (n || 0) / 1e6;
-  return "$" + v.toLocaleString("en-US", { maximumFractionDigits: 2 });
-}
-function fmtN(n) {
-  if (n === 0) return "0";
-  if (n >= 1e6) return (n / 1e6).toFixed(1) + "M";
-  if (n >= 1e3) return (n / 1e3).toFixed(1) + "k";
-  return String(n);
-}
-function allotmentPill(v) {
-  return v > 0 ? '<span class="pill lim">' + fmtN(v) + '</span>' : '<span class="pill unlim">unlimited</span>';
-}
-function tokenBar(used, cap) {
-  if (!cap || cap <= 0) return '<span class="muted">—</span>';
-  const pct = Math.min(100, Math.round(100 * used / cap));
-  const cls = pct >= 100 ? " full" : "";
-  return '<div class="bar"><span class="' + cls + '" style="width:' + pct + '%"></span></div><span class="muted">' + fmtN(used) + " / " + fmtN(cap) + "</span>";
-}
-async function copyText(text) {
-  try { await navigator.clipboard.writeText(text); } catch (e) {}
-}
-
-function login() {
-  setKey($("loginKey").value.trim());
-  api("/api/admin/tenants").then(() => { $("loginView").style.display = "none"; $("appView").style.display = "block"; refreshAll(); })
-    .catch((e) => { setKey(""); $("loginErr").textContent = "Invalid admin key: " + e.message; });
-}
-function logout() {
-  setKey("");
-  $("appView").style.display = "none";
-  $("loginView").style.display = "block";
-  $("loginKey").value = "";
-  $("loginErr").textContent = "";
-}
-
-function showTab(name) {
-  $("tabTenants").classList.toggle("active", name === "tenants");
-  $("tabSubs").classList.toggle("active", name === "subs");
-  $("tabCORS").classList.toggle("active", name === "cors");
-  $("viewTenants").style.display = name === "tenants" ? "block" : "none";
-  $("viewSubs").style.display = name === "subs" ? "block" : "none";
-  $("viewCORS").style.display = name === "cors" ? "block" : "none";
-  $("viewInvoices").style.display = name === "invoices" ? "block" : "none";
-  $("tabInvoices").classList.toggle("active", name === "invoices");
-  if (name === "invoices") loadInvoices();
-  if (name === "cors") loadCORS();
-}
-
-function loadInvoices() {
-  $("invoiceRows").innerHTML = '<tr><td colspan="6" class="muted">Invoices data loaded from gateway.</td></tr>';
-}
-function refreshAll() { loadSubs().then(loadTenants); }
-
-async function loadCORS() {
-  const d = await api("/api/admin/cors-origins");
-  $("corsOrigins").value = (d.origins || []).join("\n");
-}
-
-async function saveCORS() {
-  const raw = $("corsOrigins").value.trim();
-  const origins = raw ? raw.split("\n").map(s => s.trim()).filter(Boolean) : [];
-  await api("/api/admin/cors-origins", "PUT", { origins });
-  alert("CORS origins saved.");
-}
-
-async function loadSubs() {
-  const d = await api("/api/admin/subscriptions");
-  subs = d.data || [];
-  const sel = $("tSub");
-  sel.innerHTML = '<option value="">(none / unlimited)</option>' + subs.map((s) =>
-    '<option value="' + s.id + '">' + s.name + "</option>").join("");
-  $("subRows").innerHTML = subs.map((s) => {
-    return '<tr>' +
-      '<td><strong>' + s.name + '</strong></td>' +
-      '<td>' + allotmentPill(s.monthly_input_tokens) + '</td>' +
-      '<td>' + allotmentPill(s.monthly_output_tokens) + '</td>' +
-      '<td class="right"><button class="ghost" onclick="editSub(' + s.id + ')">Edit</button> ' +
-      '<button class="danger" onclick="delSub(' + s.id + ')">Delete</button></td></tr>';
-  }).join("");
-}
-
-async function loadTenants() {
-  const d = await api("/api/admin/tenants");
-  tenants = d.data || [];
-  $("tenantRows").innerHTML = tenants.map((t) => {
-    const u = t.usage_this_month || {};
-    const sub = t.subscription;
-    const capIn = sub ? sub.monthly_input_tokens : 0;
-    const capOut = sub ? sub.monthly_output_tokens : 0;
-    const on = t.enabled ? '<span class="badge on">enabled</span>' : '<span class="badge off">disabled</span>';
-    const subOpts = '<option value=""' + (!sub ? " selected" : "") + '>(none)</option>' + subs.map((s) =>
-      '<option value="' + s.id + '"' + (sub && sub.id === s.id ? " selected" : "") + '>' + s.name + '</option>').join("");
-    const subSelect = '<select style="width:auto;padding:4px 6px;font-size:12px" onchange="changeTenantSub(' + t.id + ',this.value)">' + subOpts + '</select>';
-    return '<tr>' +
-      '<td><strong>' + t.name + "</strong><br><span class='muted'>" + on + "</span></td>" +
-      '<td>' + subSelect + '</td>' +
-      '<td><div class="muted">in</div>' + tokenBar(u.input_tokens || 0, capIn) +
-      '<div class="muted" style="margin-top:6px">out</div>' + tokenBar(u.output_tokens || 0, capOut) + "</td>" +
-      '<td><strong>' + fmtMicro(t.balance_micro) + '</strong><br><span class="muted">' + fmtMicro(u.cost_micro) + " used</span></td>" +
-      '<td class="right"><button class="ghost" onclick="topup(' + t.id + ')">Top up</button> ' +
-      '<button class="ghost" onclick="regenKey(' + t.id + ')">Regenerate key</button> ' +
-      '<button class="ghost" onclick="editTenant(' + t.id + ')">Edit</button> ' +
-      '<button class="ghost" onclick="openTenantDetails(' + t.id + ')">Details</button></td></tr>';
-  }).join("");
-}
-
-async function changeTenantSub(id, val) {
-  const body = val === "" ? { clear_subscription: true } : { subscription_id: parseInt(val, 10) };
-  try {
-    await api("/api/admin/tenants/" + id, "PUT", body);
-    await loadTenants();
-  } catch (e) { alert(e.message); }
-}
-
-async function createTenant() {
-  const name = $("tName").value.trim();
-  if (!name) { alert("name required"); return; }
-  const body = { name, balance_micro: parseInt($("tBalance").value || "0", 10) };
-  const sid = parseInt($("tSub").value, 10);
-  if (sid) body.subscription_id = sid;
-  const r = await api("/api/admin/tenants", "POST", body);
-  $("tName").value = "";
-  $("newKeyValue").textContent = r.key || "(no key returned)";
-  $("newKeyBanner").style.display = "block";
-  await loadTenants();
-}
-
-async function createSub() {
-  const name = $("sName").value.trim();
-  if (!name) { alert("name required"); return; }
-  await api("/api/admin/subscriptions", "POST", {
-    name,
-    monthly_input_tokens: parseInt($("sIn").value || "0", 10),
-    monthly_output_tokens: parseInt($("sOut").value || "0", 10),
-  });
-  $("sName").value = "";
-  await refreshAll();
-}
-
-function topup(id) {
-  const t = tenants.find((x) => x.id === id);
-  const amt = prompt("Top up " + t.name + " by (micro-USD):", "1000000");
-  if (amt === null) return;
-  api("/api/admin/tenants/" + id + "/topup", "POST", { amount_micro: parseInt(amt, 10) })
-    .then(loadTenants).catch((e) => alert(e.message));
-}
-
-async function regenKey(id) {
-  const t = tenants.find((x) => x.id === id);
-  if (!confirm("Regenerate API key for " + t.name + "? The old key stops working immediately.")) return;
-  const r = await api("/api/admin/tenants/" + id + "/regenerate-key", "POST");
-  $("newKeyValue").textContent = r.key || "(no key returned)";
-  $("newKeyBanner").style.display = "block";
-}
-
-let editingId = null;
-let detailId = null;
-
-function showDetailTab(name) {
-  $("tabUsage").classList.toggle("active", name === "usage");
-  $("tabWebhooks").classList.toggle("active", name === "webhooks");
-  $("tabAlerts").classList.toggle("active", name === "alerts");
-  $("detailUsage").style.display = name === "usage" ? "block" : "none";
-  $("detailWebhooks").style.display = name === "webhooks" ? "block" : "none";
-  $("detailAlerts").style.display = name === "alerts" ? "block" : "none";
-  if (name === "usage") loadDetailUsage();
-  if (name === "webhooks") loadDetailWebhooks();
-  if (name === "alerts") loadDetailAlerts();
-}
-
-async function openTenantDetails(id) {
-  detailId = id;
-  const t = tenants.find((x) => x.id === id);
-  $("detailTenantName").textContent = "Tenant: " + (t ? t.name : id);
-  $("detailModal").style.display = "flex";
-  showDetailTab("usage");
-}
-
-function closeDetailModal() {
-  $("detailModal").style.display = "none";
-  detailId = null;
-}
-
-async function loadDetailUsage() {
-  if (!detailId) return;
-  $("detailModelRows").innerHTML = '<tr><td colspan="5" class="muted">Loading…</td></tr>';
-  try {
-    const d = await api("/api/admin/tenants/" + detailId + "/usage-by-model");
-    const rows = d.data || [];
-    if (rows.length === 0) {
-      $("detailModelRows").innerHTML = '<tr><td colspan="5" class="muted">No usage recorded this month yet.</td></tr>';
-      return;
-    }
-    $("detailModelRows").innerHTML = rows.map((r) => {
-      return '<tr>' +
-        '<td><code>' + r.model + '</code></td>' +
-        '<td>' + fmtN(r.input_tokens || 0) + '</td>' +
-        '<td>' + fmtN(r.output_tokens || 0) + '</td>' +
-        '<td>' + fmtMicro(r.cost_micro || 0) + '</td>' +
-        '<td>' + (r.call_count || 0) + '</td></tr>';
-    }).join("");
-  } catch (e) {
-    $("detailModelRows").innerHTML = '<tr><td colspan="5" class="muted">Error: ' + e.message + '</td></tr>';
-  }
-}
-
-async function loadDetailWebhooks() {
-  if (!detailId) return;
-  $("detailWebhookRows").innerHTML = '<tr><td colspan="4" class="muted">Loading…</td></tr>';
-  try {
-    const d = await api("/api/admin/tenants/" + detailId + "/webhooks");
-    const rows = d.data || [];
-    if (rows.length === 0) {
-      $("detailWebhookRows").innerHTML = '<tr><td colspan="4" class="muted">No webhooks registered.</td></tr>';
-      return;
-    }
-    $("detailWebhookRows").innerHTML = rows.map((h) => {
-      return '<tr>' +
-        '<td><code class="mono">' + h.url + '</code></td>' +
-        '<td><span class="muted">— stored in DB —</span></td>' +
-        '<td>' + (h.enabled ? '<span class="badge on">enabled</span>' : '<span class="badge off">disabled</span>') + '</td>' +
-        '<td class="right"><button class="danger" onclick="delWebhook(' + h.id + ')">Delete</button></td></tr>';
-    }).join("");
-  } catch (e) {
-    $("detailWebhookRows").innerHTML = '<tr><td colspan="4" class="muted">Error: ' + e.message + '</td></tr>';
-  }
-}
-
-async function loadDetailAlerts() {
-  if (!detailId) return;
-  $("detailAlertRows").innerHTML = '<tr><td colspan="4" class="muted">Loading…</td></tr>';
-  try {
-    const d = await api("/api/admin/tenants/" + detailId + "/alerts");
-    const rows = d.data || [];
-    if (rows.length === 0) {
-      $("detailAlertRows").innerHTML = '<tr><td colspan="4" class="muted">No alert history.</td></tr>';
-      return;
-    }
-    $("detailAlertRows").innerHTML = rows.map((r) => {
-      return '<tr>' +
-        '<td><code>' + r.event + '</code></td>' +
-        '<td>' + (r.http_status || '<span class="muted">—</span>') + '</td>' +
-        '<td>' + (r.error_msg ? '<span class="muted">' + r.error_msg + '</span>' : '') + '</td>' +
-        '<td><span class="muted">' + (r.sent_at || '') + '</span></td></tr>';
-    }).join("");
-  } catch (e) {
-    $("detailAlertRows").innerHTML = '<tr><td colspan="4" class="muted">Error: ' + e.message + '</td></tr>';
-  }
-}
-
-async function addWebhook() {
-  if (!detailId) return;
-  const url = $("newWebhookUrl").value.trim();
-  if (!url) { alert("URL required"); return; }
-  try {
-    const r = await api("/api/admin/tenants/" + detailId + "/webhooks", "POST", { url });
-    if (r && r.secret) {
-      alert("Webhook registered. Secret (save now, only shown once):\n\n" + r.secret);
-    }
-    $("newWebhookUrl").value = "";
-    await loadDetailWebhooks();
-  } catch (e) { alert(e.message); }
-}
-
-async function delWebhook(id) {
-  if (!confirm("Delete webhook " + id + "?")) return;
-  await api("/api/admin/webhooks/" + id, "DELETE");
-  await loadDetailWebhooks();
-}
-
-function editTenant(id) {
-  editingId = id;
-  const t = tenants.find((x) => x.id === id);
-  $("eName").value = t.name;
-  $("eEnabled").value = String(t.enabled);
-  $("eOrigins").value = (t.allowed_origins || []).join("\n");
-  const sel = $("eSub");
-  sel.innerHTML = '<option value="">(none / unlimited)</option>' + subs.map((s) =>
-    '<option value="' + s.id + '"' + (t.subscription && t.subscription.id === s.id ? " selected" : "") + ">" + s.name + " — " + allotmentPill(s.monthly_input_tokens) + " in / " + allotmentPill(s.monthly_output_tokens) + " out</option>").join("");
-  $("editModal").style.display = "flex";
-}
-
-function closeModal() {
-  $("editModal").style.display = "none";
-  editingId = null;
-}
-
-async function saveTenant() {
-  if (!editingId) return;
-  const body = { name: $("eName").value.trim(), enabled: $("eEnabled").value === "true" };
-  const sid = $("eSub").value;
-  if (sid === "") body.clear_subscription = true;
-  else body.subscription_id = parseInt(sid, 10);
-  const origins = $("eOrigins").value.split("\n").map(s => s.trim()).filter(Boolean);
-  body.allowed_origins = origins;
-  await api("/api/admin/tenants/" + editingId, "PUT", body);
-  closeModal();
-  await loadTenants();
-}
-
-function editSub(id) {
-  const s = subs.find((x) => x.id === id);
-  $("eSubName").value = s.name;
-  $("eSubIn").value = s.monthly_input_tokens;
-  $("eSubOut").value = s.monthly_output_tokens;
-  editingId = id;
-  $("editSubModal").style.display = "flex";
-}
-function closeSubModal() { $("editSubModal").style.display = "none"; editingId = null; }
-function saveSub() {
-  if (!editingId) return;
-  const body = {
-    name: $("eSubName").value.trim(),
-    monthly_input_tokens: parseInt($("eSubIn").value, 10) || 0,
-    monthly_output_tokens: parseInt($("eSubOut").value, 10) || 0,
-  };
-  api("/api/admin/subscriptions/" + editingId, "PUT", body).then(() => { closeSubModal(); refreshAll(); }).catch((e) => alert(e.message));
-}
-
-async function delSub(id) {
-  if (!confirm("Delete subscription class " + id + "? Referencing tenants become unlimited.")) return;
-  await api("/api/admin/subscriptions/" + id, "DELETE");
-  await refreshAll();
-}
-
-if (key()) {
-  api("/api/admin/tenants").then(() => {
-    $("loginView").style.display = "none";
-    $("appView").style.display = "block";
-    refreshAll();
-  }).catch(() => { setKey(""); });
-}
-</script>
+  <script src="vendor.js"></script>
 </body>
 </html>
