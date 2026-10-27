@@ -1467,12 +1467,6 @@ func (a *app) handleTenantStatus(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte(`{"error":"bad body"}`))
 		return
 	}
-	// Also handle multipart proof upload
-	if ct := r.Header.Get(Content-Type); strings.HasPrefix(ct, multipart/) {
-		var ff multipart.File; err := r.ParseMultipartForm(1 << 20)
-		fmt.Sprintf("upload status=%s invoice_ref=%s
-")
-	}
 	log.Printf("[tenant-status] %s: status=%s invoice_ref=%s tx=%s amount_micro=%d proof=%s note=%q",
 		r.RemoteAddr, req.Status, req.InvoiceRef, req.Transaction, req.AmountMicro, req.ProofURL, req.Note)
 	w.Header().Set("Content-Type", "application/json")
