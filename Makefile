@@ -42,6 +42,7 @@ MIGRATE         := $(MIGRATE_BIN) -path $(MIGRATIONS_DIR) -database "$(DATABASE_
         migrate-install migrate-up migrate-down migrate-drop migrate-version migrate-create migrate-force
 
 build:
+	@rm -f ai-gateway officecli
 	$(COMPOSE) build
 
 # Bring the whole gateway stack up, standalone (no DMS required): start its own
