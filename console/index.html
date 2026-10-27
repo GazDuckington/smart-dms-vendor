@@ -136,6 +136,22 @@
   </main>
 </div>
 
+<div id="editSubModal" style="position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:100;display:none;align-items:center;justify-content:center">
+  <div class="card" style="width:700px;max-width:95vw;max-height:90vh;overflow-y:auto">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px">
+      <h2>Edit Subscription</h2>
+      <button class="ghost" onclick="closeSubModal()">✕</button>
+    </div>
+    <div class="form-row">
+      <input id="eSubName" placeholder="Class name">
+      <input id="eSubIn" type="number" placeholder="Monthly input tokens (0 = unlimited)">
+      <input id="eSubOut" type="number" placeholder="Monthly output tokens (0 = unlimited)">
+      <button class="act" onclick="saveSub()">Save</button>
+    </div>
+    <p class="muted">0 = unlimited. The gateway enforces the monthly input allotment (429).</p>
+  </div>
+</div>
+
 <!-- Tenant detail modal -->
 <div id="detailModal" style="position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:200;display:none;align-items:center;justify-content:center">
   <div class="card" style="width:700px;max-width:95vw;max-height:90vh;overflow-y:auto">
@@ -519,17 +535,21 @@ async function saveTenant() {
 
 function editSub(id) {
   const s = subs.find((x) => x.id === id);
-  const name = prompt("Class name:", s.name);
-  if (name === null) return;
-  const tin = prompt("Monthly input tokens (0 = unlimited):", s.monthly_input_tokens);
-  if (tin === null) return;
-  const tout = prompt("Monthly output tokens (0 = unlimited):", s.monthly_output_tokens);
-  if (tout === null) return;
-  api("/api/admin/subscriptions/" + id, "PUT", {
-    name,
-    monthly_input_tokens: parseInt(tin, 10),
-    monthly_output_tokens: parseInt(tout, 10),
-  }).then(refreshAll).catch((e) => alert(e.message));
+  $("eSubName").value = s.name;
+  $("eSubIn").value = s.monthly_input_tokens;
+  $("eSubOut").value = s.monthly_output_tokens;
+  editingId = id;
+  $("editSubModal").style.display = "flex";
+}
+function closeSubModal() { $("editSubModal").style.display = "none"; editingId = null; }
+function saveSub() {
+  if (!editingId) return;
+  const body = {
+    name: $("eSubName").value.trim(),
+    monthly_input_tokens: parseInt($("eSubIn").value, 10) || 0,
+    monthly_output_tokens: parseInt($("eSubOut").value, 10) || 0,
+  };
+  api("/api/admin/subscriptions/" + editingId, "PUT", body).then(() => { closeSubModal(); refreshAll(); }).catch((e) => alert(e.message));
 }
 
 async function delSub(id) {
