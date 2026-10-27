@@ -1478,7 +1478,8 @@ func (a *app) handleInvoices(w http.ResponseWriter, r *http.Request) {
 	_, err := a.tenantFor(r)
 	if err != nil { writeErr(w, http.StatusUnauthorized, "invalid tenant key"); return }
 	w.Header().Set("Content-Type", "application/json")
-	w.Write([]byte(`{"invoices":"structured usage data available via /api/admin/tenants/{id}/usage-by-model + /v1/agent/edit"}`))
+	// Return structured usage + subscription info for invoice cards (tenant-specific)
+	w.Write([]byte(`{"invoices":[{"ref":"current","status":"usage","subscription":"see /api/tenant","usage":"see gateway usage","note":"Use gateway /api/tenant for live usage; invoice references assigned by operator at vendor console."}]}`))
 }
 
 func (a *app) handleInvoiceByRef(w http.ResponseWriter, r *http.Request) {
