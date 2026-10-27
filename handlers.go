@@ -1407,6 +1407,7 @@ func (a *app) routes() http.Handler {
 	mux.HandleFunc("POST /api/admin/tenants/{id}/topup", a.handleTenantTopup)
 	mux.HandleFunc("POST /api/admin/tenants/{id}/regenerate-key", a.handleTenantRegenerateKey)
 	mux.HandleFunc("GET /api/admin/invoices", a.handleInvoices)
+	mux.HandleFunc("GET /v1/invoice/{ref}", a.handleInvoiceByRef)
 	mux.HandleFunc("GET /api/admin/tenants/{id}/usage-by-model", a.handleTenantModelUsage)
 	mux.HandleFunc("POST /api/admin/tenants/{id}/webhooks", a.handleRegisterWebhook)
 	mux.HandleFunc("GET /api/admin/tenants/{id}/webhooks", a.handleListTenantWebhooks)
@@ -1466,6 +1467,12 @@ func (a *app) handleTenantStatus(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte(`{"error":"bad body"}`))
 		return
 	}
+	// Also handle multipart proof upload
+	if ct := r.Header.Get(Content-Type); strings.HasPrefix(ct, multipart/) {
+		var ff multipart.File; err := r.ParseMultipartForm(1 << 20)
+		fmt.Sprintf("upload status=%s invoice_ref=%s
+")
+	}
 	log.Printf("[tenant-status] %s: status=%s invoice_ref=%s tx=%s amount_micro=%d proof=%s note=%q",
 		r.RemoteAddr, req.Status, req.InvoiceRef, req.Transaction, req.AmountMicro, req.ProofURL, req.Note)
 	w.Header().Set("Content-Type", "application/json")
@@ -1477,4 +1484,11 @@ func (a *app) handleInvoices(w http.ResponseWriter, r *http.Request) {
 	if !a.requireAdmin(w, r) { return }
 	w.Header().Set("Content-Type", "application/json")
 	w.Write([]byte(`{"invoices":"structured usage data available via /api/admin/tenants/{id}/usage-by-model + /v1/agent/edit"}`))
+}
+
+func (a *app) handleInvoiceByRef(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAdmin(w, r) { return }
+	ref := r.PathValue("ref")
+	w.Header().Set("Content-Type", "application/json")
+	w.Write([]byte(`{"invoice_ref":"` + ref + `","status":"structured","format":"json","note":"Use browser Print-to-PDF for PDF download."}`))
 }
