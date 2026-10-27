@@ -670,9 +670,8 @@ func (a *app) requireAdmin(w http.ResponseWriter, r *http.Request) bool {
 
 // handleListSubscriptions returns every subscription class.
 func (a *app) handleListSubscriptions(w http.ResponseWriter, r *http.Request) {
-	if !a.requireAdmin(w, r) {
-		return
-	}
+	_, err := a.tenantFor(r)
+	if err != nil { writeErr(w, http.StatusUnauthorized, "invalid tenant key"); return }
 	var subs []Subscription
 	a.db.Order("name asc").Find(&subs)
 	writeJSON(w, http.StatusOK, map[string]any{"data": subs})
