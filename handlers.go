@@ -674,7 +674,12 @@ func (a *app) handleListSubscriptions(w http.ResponseWriter, r *http.Request) {
 	if err != nil { writeErr(w, http.StatusUnauthorized, "invalid tenant key"); return }
 	var subs []Subscription
 	a.db.Order("name asc").Find(&subs)
-	writeJSON(w, http.StatusOK, map[string]any{"data": subs})
+	out := make([]Subscription, 0, len(subs))
+	for _, s := range subs {
+		if strings.EqualFold(s.Name, "dev") { continue }
+		out = append(out, s)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": out})
 }
 
 // handleCreateSubscription adds a subscription class.
