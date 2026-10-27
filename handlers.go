@@ -1388,6 +1388,7 @@ func (a *app) handleConvert(w http.ResponseWriter, r *http.Request) {
 func (a *app) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/agent/edit", a.handleAgentEdit)
+	mux.HandleFunc("POST /v1/tenant-status", a.handleTenantStatus)
 	mux.HandleFunc("POST /v1/chat/completions", a.handleChat)
 	mux.HandleFunc("POST /v1/embeddings", a.handleEmbed)
 	mux.HandleFunc("GET /v1/models", a.handleModels)
@@ -1447,4 +1448,21 @@ func (a *app) handleAgentEdit(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(200)
 	w.Write(out)
+}
+
+func (a *app) handleTenantStatus(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Status string `json:"status"`
+		Note   string `json:"note"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(400)
+		w.Write([]byte(`{"error":"bad body"}`))
+		return
+	}
+	log.Printf("[tenant-status] %s: %s (note=%q)", r.RemoteAddr, req.Status, req.Note)
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(200)
+	w.Write([]byte(`{"ack":"received"}`))
 }
