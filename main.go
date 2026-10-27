@@ -96,9 +96,21 @@ func seed(db *gorm.DB) {
 	var subs []Subscription
 	db.Find(&subs)
 	if len(subs) == 0 {
-		s := Subscription{Name: "Starter", MonthlyInputTokens: 0, MonthlyOutputTokens: 0}
+		s := Subscription{Name: "Dev", MonthlyInputTokens: 0, MonthlyOutputTokens: 0}
 		if err := db.Create(&s).Error; err != nil {
-			log.Fatalf("seed subscription: %v", err)
+			log.Fatalf("seed subscription Dev: %v", err)
+		}
+		subs = append(subs, s)
+		for _, cls := range []Subscription{
+			{Name: "Growth", MonthlyInputTokens: 100000000, MonthlyOutputTokens: 40000000},
+			{Name: "Standard", MonthlyInputTokens: 300000000, MonthlyOutputTokens: 120000000},
+			{Name: "Enterprise", MonthlyInputTokens: 1000000000, MonthlyOutputTokens: 500000000},
+		} {
+			if err := db.Create(&cls).Error; err != nil {
+				log.Printf("seed subscription %s: %v", cls.Name, err)
+			} else {
+				subs = append(subs, cls)
+			}
 		}
 		subs = append(subs, s)
 		log.Printf("seeded default subscription class %q (unlimited tokens)", s.Name)

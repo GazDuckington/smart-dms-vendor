@@ -15,6 +15,10 @@ RUN go build -trimpath -ldflags="-s -w" -o ai-gateway .
 FROM alpine:3.20
 WORKDIR /app
 RUN adduser -D -u 10001 dms
+FROM alpine:3.20
+WORKDIR /app
+RUN adduser -D -u 10001 dms
+RUN apk add --no-cache curl ca-certificates bash libgcc libstdc++
 COPY --from=builder /app/ai-gateway /app/ai-gateway
 COPY officecli /usr/local/bin/officecli
 RUN chmod +x /usr/local/bin/officecli
