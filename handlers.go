@@ -1475,13 +1475,15 @@ func (a *app) handleTenantStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *app) handleInvoices(w http.ResponseWriter, r *http.Request) {
-	if !a.requireAdmin(w, r) { return }
+	_, err := a.tenantFor(r)
+	if err != nil { writeErr(w, http.StatusUnauthorized, "invalid tenant key"); return }
 	w.Header().Set("Content-Type", "application/json")
 	w.Write([]byte(`{"invoices":"structured usage data available via /api/admin/tenants/{id}/usage-by-model + /v1/agent/edit"}`))
 }
 
 func (a *app) handleInvoiceByRef(w http.ResponseWriter, r *http.Request) {
-	if !a.requireAdmin(w, r) { return }
+	_, err := a.tenantFor(r)
+	if err != nil { writeErr(w, http.StatusUnauthorized, "invalid tenant key"); return }
 	ref := r.PathValue("ref")
 	w.Header().Set("Content-Type", "application/json")
 	w.Write([]byte(`{"invoice_ref":"` + ref + `","status":"structured","format":"json","note":"Use browser Print-to-PDF for PDF download."}`))
