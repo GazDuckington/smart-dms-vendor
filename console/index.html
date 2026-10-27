@@ -72,6 +72,7 @@
     <div class="tabs">
       <button id="tabTenants" class="active" onclick="showTab('tenants')">Tenants</button>
       <button id="tabSubs" onclick="showTab('subs')">Subscription classes</button>
+      <button id="tabInvoices" onclick="showTab('invoices')">Invoices</button>
       <button id="tabCORS" onclick="showTab('cors')">CORS</button>
     </div>
 
@@ -119,6 +120,20 @@
         <table>
           <thead><tr><th>Class</th><th>Input / month</th><th>Output / month</th><th></th></tr></thead>
           <tbody id="subRows"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="viewInvoices" style="display:none">
+      <div class="card">
+        <h2>Usage & Invoices</h2>
+        <p class="muted">Monthly token usage is enforced at the gateway. Invoices are generated from usage_records; payment is handled via operator top-up.</p>
+        <div class="form-row" style="margin-top:8px">
+          <button class="act" onclick="loadInvoices()">Refresh usage</button>
+        </div>
+        <table>
+          <thead><tr><th>Tenant</th><th>Model</th><th>Input tokens</th><th>Output tokens</th><th>Cost (micro)</th><th>Calls</th></tr></thead>
+          <tbody id="invoiceRows"><tr><td colspan="6" class="muted">Click Refresh to load usage.</td></tr></tbody>
         </table>
       </div>
     </section>

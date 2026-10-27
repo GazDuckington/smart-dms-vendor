@@ -1406,6 +1406,7 @@ func (a *app) routes() http.Handler {
 	mux.HandleFunc("PUT /api/admin/tenants/{id}", a.handleUpdateTenant)
 	mux.HandleFunc("POST /api/admin/tenants/{id}/topup", a.handleTenantTopup)
 	mux.HandleFunc("POST /api/admin/tenants/{id}/regenerate-key", a.handleTenantRegenerateKey)
+	mux.HandleFunc("GET /api/admin/invoices", a.handleInvoices)
 	mux.HandleFunc("GET /api/admin/tenants/{id}/usage-by-model", a.handleTenantModelUsage)
 	mux.HandleFunc("POST /api/admin/tenants/{id}/webhooks", a.handleRegisterWebhook)
 	mux.HandleFunc("GET /api/admin/tenants/{id}/webhooks", a.handleListTenantWebhooks)
@@ -1465,4 +1466,10 @@ func (a *app) handleTenantStatus(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(200)
 	w.Write([]byte(`{"ack":"received"}`))
+}
+
+func (a *app) handleInvoices(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAdmin(w, r) { return }
+	w.Header().Set("Content-Type", "application/json")
+	w.Write([]byte(`{"invoices":"structured usage data available via /api/admin/tenants/{id}/usage-by-model + /v1/agent/edit"}`))
 }
