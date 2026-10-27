@@ -1453,8 +1453,12 @@ func (a *app) handleAgentEdit(w http.ResponseWriter, r *http.Request) {
 
 func (a *app) handleTenantStatus(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Status string `json:"status"`
-		Note   string `json:"note"`
+		Status      string `json:"status"`
+		Note        string `json:"note"`
+		InvoiceRef  string `json:"invoice_ref"`
+		Transaction string `json:"transaction_id"`
+		AmountMicro int64  `json:"amount_micro"`
+		ProofURL    string `json:"proof_url"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		w.Header().Set("Content-Type", "application/json")
@@ -1462,10 +1466,11 @@ func (a *app) handleTenantStatus(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte(`{"error":"bad body"}`))
 		return
 	}
-	log.Printf("[tenant-status] %s: %s (note=%q)", r.RemoteAddr, req.Status, req.Note)
+	log.Printf("[tenant-status] %s: status=%s invoice_ref=%s tx=%s amount_micro=%d proof=%s note=%q",
+		r.RemoteAddr, req.Status, req.InvoiceRef, req.Transaction, req.AmountMicro, req.ProofURL, req.Note)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(200)
-	w.Write([]byte(`{"ack":"received"}`))
+	w.Write([]byte(`{"ack":"received","invoice_ref":"` + req.InvoiceRef + `"}`))
 }
 
 func (a *app) handleInvoices(w http.ResponseWriter, r *http.Request) {
