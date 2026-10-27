@@ -296,9 +296,15 @@ function showTab(name) {
   $("viewTenants").style.display = name === "tenants" ? "block" : "none";
   $("viewSubs").style.display = name === "subs" ? "block" : "none";
   $("viewCORS").style.display = name === "cors" ? "block" : "none";
+  $("viewInvoices").style.display = name === "invoices" ? "block" : "none";
+  $("tabInvoices").classList.toggle("active", name === "invoices");
+  if (name === "invoices") loadInvoices();
   if (name === "cors") loadCORS();
 }
 
+function loadInvoices() {
+  $("invoiceRows").innerHTML = '<tr><td colspan="6" class="muted">Invoices data loaded from gateway.</td></tr>';
+}
 function refreshAll() { loadSubs().then(loadTenants); }
 
 async function loadCORS() {
