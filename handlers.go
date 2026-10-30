@@ -668,10 +668,17 @@ func (a *app) requireAdmin(w http.ResponseWriter, r *http.Request) bool {
 	return false
 }
 
-// handleListSubscriptions returns every subscription class.
+// handleListSubscriptions returns subscription classes.
+// Accepts either admin key (returns all) or tenant key (returns all except Dev).
 func (a *app) handleListSubscriptions(w http.ResponseWriter, r *http.Request) {
+	if a.adminOK(r) {
+		var subs []Subscription
+		a.db.Order("name asc").Find(&subs)
+		writeJSON(w, http.StatusOK, map[string]any{"data": subs})
+		return
+	}
 	_, err := a.tenantFor(r)
-	if err != nil { writeErr(w, http.StatusUnauthorized, "invalid tenant key"); return }
+	if err != nil { writeErr(w, http.StatusUnauthorized, "invalid key"); return }
 	var subs []Subscription
 	a.db.Order("name asc").Find(&subs)
 	out := make([]Subscription, 0, len(subs))
@@ -1424,6 +1431,10 @@ func (a *app) routes() http.Handler {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
+	// Serve static files from console directory
+	fs := http.FileServer(http.Dir("console"))
+	mux.Handle("GET /vendor.css", fs)
+	mux.Handle("GET /vendor.js", fs)
 	// Superadmin console (embedded UI, same-origin).
 	mux.HandleFunc("GET /{$}", serveConsole)
 	mux.HandleFunc("GET /console", serveConsole)
