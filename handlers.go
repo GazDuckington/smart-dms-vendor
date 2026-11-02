@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
@@ -1474,25 +1475,48 @@ func (a *app) routes() http.Handler {
 // for a future pre-charge reservation.
 var _ = context.Background
 
-// Agentic document editing — runs OfficeCLI in vendor (design limit: all agent work stays here).
+// Agentic document editing — runs OfficeCLI in vendor (design limit: all agent
+// work stays here). All filesystem operations go through OfficeCLI so the
+// gateway never manipulates Office documents directly.
 func (a *app) handleAgentEdit(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	var payload struct {
-		DocPath string `json:"doc_path"`
-		Command string `json:"command"` // get | batch (JSON array of ops)
+		DocPath  string              `json:"doc_path"`
+		Command  string              `json:"command"`   // get | batch | open | close | save | ...
+		Commands []map[string]any    `json:"commands"`  // batch ops, fed to officecli's stdin when command == "batch"
 	}
-	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil || payload.DocPath == "" {
-		http.Error(w, `{"error":"missing doc_path or command"}`, 400)
+	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil || payload.DocPath == "" || payload.Command == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "doc_path and command are required"})
 		return
 	}
-	cmdStr := []string{"officecli", payload.Command, payload.DocPath, "--json"}
-	out, err := exec.Command(cmdStr[0], cmdStr[1:]...).Output()
+	args := []string{payload.Command, payload.DocPath, "--json"}
+	cmd := exec.Command("officecli", args...)
+	if payload.Command == "batch" && len(payload.Commands) > 0 {
+		b, merr := json.Marshal(payload.Commands)
+		if merr != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid commands: " + merr.Error()})
+			return
+		}
+		cmd.Stdin = bytes.NewReader(b)
+	}
+	out, err := cmd.Output()
 	if err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":"officecli failed: %v"}`, err), 502)
+		code := http.StatusBadGateway
+		msg := fmt.Sprintf("officecli failed: %v", err)
+		if ee, ok := err.(*exec.Error); ok && strings.Contains(ee.Name, "officecli") {
+			code = http.StatusServiceUnavailable
+			msg = "officecli binary not available in this gateway image"
+		} else if ee, ok := err.(*exec.ExitError); ok {
+			msg += fmt.Sprintf(" (exit %d)", ee.ExitCode())
+			if len(ee.Stderr) > 0 {
+				msg += ": " + strings.TrimSpace(string(ee.Stderr))
+			}
+		}
+		writeJSON(w, code, map[string]any{"error": msg})
 		return
 	}
 	w.WriteHeader(200)
-	w.Write(out)
+	_, _ = w.Write(out)
 }
 
 func (a *app) handleTenantStatus(w http.ResponseWriter, r *http.Request) {

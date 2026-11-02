@@ -21,8 +21,8 @@ RUN adduser -D -u 10001 dms
 RUN apk add --no-cache curl ca-certificates bash libgcc libstdc++
 COPY --from=builder /app/ai-gateway /app/ai-gateway
 COPY --from=builder /app/console /app/console
-# COPY officecli /usr/local/bin/officecli  # rebuilt separately; binary missing from repo
-# RUN chmod +x /usr/local/bin/officecli
+COPY officecli /usr/local/bin/officecli
+RUN chmod +x /usr/local/bin/officecli
 COPY config.yaml /app/config.yaml
 USER dms
 EXPOSE 8091
