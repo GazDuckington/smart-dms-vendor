@@ -98,7 +98,7 @@
       const capIn = sub?sub.monthly_input_tokens:0, capOut = sub?sub.monthly_output_tokens:0;
       const on = t.enabled?'<span class="badge on">enabled</span>':'<span class="badge off">disabled</span>';
       const subOpts = '<option value=""'+(!sub?" selected":"")+'>(none)</option>'+subs.map(s=>'<option value="'+escapeHtml(s.id)+'"'+(sub&&sub.id===s.id?" selected":"")+'>'+escapeHtml(s.name)+'</option>').join("");
-      return '<tr><td><strong>'+escapeHtml(t.name)+'</strong><br>'+on+'</td><td><select style="width:auto;padding:4px 6px;font-size:12px" data-act="csub" data-id="'+escapeHtml(t.id)+'">'+subOpts+'</select></td><td><div class="muted">in</div>'+tokenBar(u.input_tokens,capIn)+'<div class="muted" style="margin-top:6px">out</div>'+tokenBar(u.output_tokens,capOut)+'</td><td><strong>'+escapeHtml(fmtMicro(t.balance_micro))+'</strong><br><span class="muted">'+escapeHtml(fmtMicro(u.cost_micro))+' used</span></td><td class="right"><button class="ghost" data-act="top" data-id="'+escapeHtml(t.id)+'">Top up</button> <button class="ghost" data-act="regen" data-id="'+escapeHtml(t.id)+'">Regenerate key</button> <button class="ghost" data-act="edit" data-id="'+escapeHtml(t.id)+'">Edit</button> <button class="ghost" data-act="detail" data-id="'+escapeHtml(t.id)+'">Details</button></td></tr>';
+      return '<tr><td><strong>'+escapeHtml(t.name)+'</strong><br>'+on+'</td><td><select style="width:auto;padding:4px 6px;font-size:12px" data-act="csub" data-id="'+escapeHtml(t.id)+'">'+subOpts+'</select></td><td><div class="muted">in</div>'+tokenBar(u.input_tokens,capIn)+'<div class="muted" style="margin-top:6px">out</div>'+tokenBar(u.output_tokens,capOut)+'</td><td><strong>'+escapeHtml(fmtMicro(t.balance_micro))+'</strong><br><span class="muted">'+escapeHtml(fmtMicro(u.cost_micro))+' used</span></td><td class="right"><button class="ghost" data-act="showkey" data-id="'+escapeHtml(t.id)+'">Show key</button> <button class="ghost" data-act="top" data-id="'+escapeHtml(t.id)+'">Top up</button> <button class="ghost" data-act="regen" data-id="'+escapeHtml(t.id)+'">Regenerate key</button> <button class="ghost" data-act="edit" data-id="'+escapeHtml(t.id)+'">Edit</button> <button class="ghost" data-act="detail" data-id="'+escapeHtml(t.id)+'">Details</button></td></tr>';
     }).join("");
   }
   window.loadTenants = loadTenants;
@@ -108,7 +108,65 @@
     const body = {name, balance_micro: parseInt($("tBalance").value||"0",10)};
     const sid = parseInt($("tSub").value,10); if(sid) body.subscription_id = sid;
     const r = await api("/api/admin/tenants","POST",body);
-    $("tName").value=""; $("newKeyValue").textContent = r.key||"(no key returned)"; $("newKeyBanner").style.display="block"; await loadTenants();
+    $("tName").value=""; showKeyFor(r.name||name, r.key); await loadTenants();
+  };
+
+  // showKeyFor presents a tenant key in the banner above the table. It is used
+  // for both freshly generated keys and keys revealed later with "Show key".
+  function showKeyFor(name, key){
+    $("newKeyTitle").textContent = "API key — " + name;
+    $("newKeyValue").textContent = key || "(no key returned)";
+    $("newKeyBanner").style.display = "block";
+    $("newKeyBanner").scrollIntoView({behavior:"smooth", block:"center"});
+  }
+
+  // copyKey prefers the async clipboard API but falls back to execCommand:
+  // navigator.clipboard only exists in secure contexts (HTTPS or localhost),
+  // and the console is normally served over plain HTTP from a LAN address.
+  window.copyKey = async function(btn){
+    const el = $("newKeyValue");
+    const text = el.textContent || "";
+    if(!text || text === "(no key returned)"){ alert("Nothing to copy."); return; }
+    let ok = false;
+    try{
+      if(navigator.clipboard && window.isSecureContext){
+        await navigator.clipboard.writeText(text);
+        ok = true;
+      }
+    }catch(e){ ok = false; }
+    if(!ok){
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.top = "-1000px";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      ta.setSelectionRange(0, text.length);
+      try{ ok = document.execCommand("copy"); }catch(e){ ok = false; }
+      document.body.removeChild(ta);
+    }
+    if(ok){
+      btn.textContent = "Copied!";
+    } else {
+      // Last resort: select the key so the operator can press Ctrl/Cmd+C.
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      const sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+      btn.textContent = "Press Ctrl+C";
+    }
+    setTimeout(()=>{ btn.textContent = "Copy"; }, 1500);
+  };
+
+  window.showTenantKey = async function(id){
+    const t = tenants.find(x=>x.id===id);
+    try{
+      const r = await api("/api/admin/tenants/"+id+"/key");
+      showKeyFor(r.name || (t?t.name:("Tenant "+id)), r.key);
+    }catch(e){ alert(e.message); }
   };
   window.createSub = async function(){
     const name = $("sName").value.trim(); if(!name){alert("name required");return;}
@@ -124,6 +182,7 @@
     if(!btn) return;
     const act = btn.dataset.act, id = parseInt(btn.dataset.id,10);
     if(act==="top") topup(id);
+    if(act==="showkey") showTenantKey(id);
     if(act==="regen") regenKey(id);
     if(act==="edit") editTenant(id);
     if(act==="detail") openTenantDetails(id);
@@ -137,7 +196,7 @@
 
   async function changeTenantSub(id,val){ const body = val===""?{clear_subscription:true}:{subscription_id:parseInt(val,10)}; try{await api("/api/admin/tenants/"+id,"PUT",body); await loadTenants();}catch(ex){alert(ex.message);} }
   function topup(id){ const t=tenants.find(x=>x.id===id); const amt=prompt("Top up "+(t?t.name:id)+" by (micro-USD):","1000000"); if(amt===null)return; api("/api/admin/tenants/"+id+"/topup","POST",{amount_micro:parseInt(amt,10)}).then(loadTenants).catch(ex=>alert(ex.message)); }
-  async function regenKey(id){ const t=tenants.find(x=>x.id===id); if(!confirm("Regenerate API key for "+(t?t.name:id)+"?"))return; const r=await api("/api/admin/tenants/"+id+"/regenerate-key","POST"); $("newKeyValue").textContent=r.key||"(no key returned)"; $("newKeyBanner").style.display="block"; }
+  async function regenKey(id){ const t=tenants.find(x=>x.id===id); if(!confirm("Regenerate API key for "+(t?t.name:id)+"? The current key stops working immediately."))return; const r=await api("/api/admin/tenants/"+id+"/regenerate-key","POST"); showKeyFor(r.name||(t?t.name:("Tenant "+id)), r.key); await loadTenants(); }
   function editTenant(id){ editingId=id; const t=tenants.find(x=>x.id===id); $("eName").value=t.name; $("eEnabled").value=String(t.enabled); $("eOrigins").value=(t.allowed_origins||[]).join("\n"); const sel=$("eSub"); sel.innerHTML='<option value="">(none / unlimited)</option>'+subs.map(s=>'<option value="'+escapeHtml(s.id)+'"'+(t.subscription&&t.subscription.id===s.id?" selected":"")+'>'+escapeHtml(s.name)+'</option>').join(""); $("editModal").classList.add("open"); }
   window.closeModal = function(){ $("editModal").classList.remove("open"); editingId=null; };
   window.saveTenant = async function(){ if(!editingId)return; const body={name:$("eName").value.trim(),enabled:$("eEnabled").value==="true"}; const sid=$("eSub").value; if(sid==="") body.clear_subscription=true; else body.subscription_id=parseInt(sid,10); body.allowed_origins=$("eOrigins").value.split("\n").map(s=>s.trim()).filter(Boolean); await api("/api/admin/tenants/"+editingId,"PUT",body); closeModal(); await loadTenants(); };

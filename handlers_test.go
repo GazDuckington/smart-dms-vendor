@@ -398,6 +398,37 @@ func TestAdminTenantsCRUD(t *testing.T) {
 	}
 }
 
+func TestTenantKeyReveal(t *testing.T) {
+	a, tenant := testApp(t, nil)
+	routes := a.routes()
+	path := "/api/admin/tenants/" + itoa(tenant.ID) + "/key"
+
+	// Admin can read the stored key again (needed to re-share it).
+	w := doJSON(t, routes, "GET", path, "admin-key", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("reveal key status = %d body=%s", w.Code, w.Body.String())
+	}
+	var got struct {
+		ID   uint   `json:"id"`
+		Name string `json:"name"`
+		Key  string `json:"key"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Key != "tenant-key-1" || got.ID != tenant.ID || got.Name != "Test" {
+		t.Fatalf("unexpected reveal payload: %+v", got)
+	}
+	if cc := w.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("cache-control = %q", cc)
+	}
+
+	// Tenant keys must not be enough to read another tenant's credential.
+	if w := doJSON(t, routes, "GET", path, tenant.Key, nil); w.Code != http.StatusUnauthorized {
+		t.Fatalf("tenant key must not reveal keys, status = %d", w.Code)
+	}
+}
+
 func TestConsoleServed(t *testing.T) {
 	a, _ := testApp(t, nil)
 	req := httptest.NewRequest(http.MethodGet, "/console", nil)

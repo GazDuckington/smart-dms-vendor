@@ -1045,6 +1045,27 @@ func (a *app) handleGetTenant(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, a.tenantAdminViewOf(t))
 }
 
+// handleGetTenantKey returns a tenant's current API key. Admin-only: the key is
+// stored in the clear because the gateway compares it on every tenant call, so
+// the console can reveal it when the operator needs to re-share it.
+func (a *app) handleGetTenantKey(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAdmin(w, r) {
+		return
+	}
+	id, err := strconv.Atoi(r.PathValue("id"))
+	if err != nil || id == 0 {
+		writeErr(w, http.StatusBadRequest, "invalid id")
+		return
+	}
+	var t Tenant
+	if err := a.db.First(&t, id).Error; err != nil {
+		writeErr(w, http.StatusNotFound, "tenant not found")
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]any{"id": t.ID, "name": t.Name, "key": t.Key})
+}
+
 // handleRegisterWebhook registers a webhook URL for a tenant.
 func (a *app) handleRegisterWebhook(w http.ResponseWriter, r *http.Request) {
 	if !a.requireAdmin(w, r) {
@@ -1417,6 +1438,7 @@ func (a *app) routes() http.Handler {
 	mux.HandleFunc("PUT /api/admin/tenants/{id}", a.handleUpdateTenant)
 	mux.HandleFunc("POST /api/admin/tenants/{id}/topup", a.handleTenantTopup)
 	mux.HandleFunc("POST /api/admin/tenants/{id}/regenerate-key", a.handleTenantRegenerateKey)
+	mux.HandleFunc("GET /api/admin/tenants/{id}/key", a.handleGetTenantKey)
 	mux.HandleFunc("GET /api/admin/invoices", a.handleInvoices)
 	mux.HandleFunc("GET /v1/invoice/{ref}", a.handleInvoiceByRef)
 	mux.HandleFunc("GET /api/admin/tenants/{id}/usage-by-model", a.handleTenantModelUsage)

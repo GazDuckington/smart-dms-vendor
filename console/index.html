@@ -45,10 +45,10 @@
           <p class="muted">The gateway generates a unique API key. Copy it and share it with the tenant via a secure channel.</p>
         </div>
         <div id="newKeyBanner" class="card" style="display:none;border-color:var(--good)">
-          <h2 style="color:var(--good)">Tenant created — share this key securely</h2>
+          <h2 id="newKeyTitle" style="color:var(--good)">Tenant created — share this key securely</h2>
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
             <code id="newKeyValue" class="mono" style="font-size:15px;flex:1;min-width:200px"></code>
-            <button class="ghost" onclick="navigator.clipboard.writeText(document.getElementById('newKeyValue').textContent).then(()=>{this.textContent='Copied!';setTimeout(()=>this.textContent='Copy',1000)})">Copy</button>
+            <button class="ghost" onclick="copyKey(this)">Copy</button>
             <button class="ghost" onclick="document.getElementById('newKeyBanner').style.display='none'">Dismiss</button>
           </div>
         </div>
