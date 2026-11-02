@@ -1453,10 +1453,16 @@ func (a *app) routes() http.Handler {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
-	// Serve static files from console directory
+	// Serve static files from console directory. `no-cache` makes browsers
+	// revalidate (Last-Modified → 304 when unchanged) instead of heuristically
+	// caching an old vendor.js for hours after a gateway rebuild.
 	fs := http.FileServer(http.Dir("console"))
-	mux.Handle("GET /vendor.css", fs)
-	mux.Handle("GET /vendor.js", fs)
+	static := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-cache")
+		fs.ServeHTTP(w, r)
+	})
+	mux.Handle("GET /vendor.css", static)
+	mux.Handle("GET /vendor.js", static)
 	// Superadmin console (embedded UI, same-origin).
 	mux.HandleFunc("GET /{$}", serveConsole)
 	mux.HandleFunc("GET /console", serveConsole)

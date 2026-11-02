@@ -440,6 +440,18 @@ func TestConsoleServed(t *testing.T) {
 	if ct := w.Header().Get("Content-Type"); ct != "text/html; charset=utf-8" {
 		t.Fatalf("content-type = %q", ct)
 	}
+	if cc := w.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("console cache-control = %q", cc)
+	}
+
+	w = httptest.NewRecorder()
+	a.routes().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/vendor.js", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("vendor.js status = %d", w.Code)
+	}
+	if cc := w.Header().Get("Cache-Control"); cc != "no-cache" {
+		t.Fatalf("vendor.js cache-control = %q", cc)
+	}
 }
 
 func TestSameOriginCORS(t *testing.T) {
