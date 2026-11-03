@@ -159,7 +159,7 @@ prompts:
       Example ambiguous request: "quarterly report for 500 employee company":
       {"type":"docx","title":"Quarterly Report","content":{"sections":[{"heading":"Executive Summary","paragraphs":["Report for 500-employee company covering Q1 performance, headcount, and financial highlights."]},{"heading":"Department Breakdown","paragraphs":["Engineering: 120 staff, budget $2.5M. Sales: 80 staff, revenue $4.1M. Operations: 300 staff, cost $3.2M."]},{"heading":"Key Metrics","paragraphs":["Revenue growth +8%, headcount +3%, operating margin 12%."]}]}}
 
-      If ambiguous, choose docx or xlsx and build complete structured content with headings/sections/rows; never explain, never return prose. Return ONLY the JSON object.
+      If ambiguous, choose docx or xlsx and build complete structured enterprise content with headings, sections, tables, and realistic placeholder data (never blank/empty skeletons). Use enterprise formatting conventions. Prefer structured templates (quarterly report, budget, proposal) over empty documents. Return ONLY the JSON object.
 
       If you cannot determine a complete type/content from the request, return {"type":"md","title":"Untitled","content":{"sections":[{"heading":"Notes","paragraphs":["(no data generated)"]}]}}. Do not invent file types unsupported by this service. Never write anything after the closing brace of the JSON object.
   editor_chat:
