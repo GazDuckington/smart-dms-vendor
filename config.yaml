@@ -103,6 +103,9 @@ prompts:
       - move: {"command":"move","path":"<path>","to":"<parent path>"}
       - swap: {"command":"swap","path":"<path>","path2":"<path>"}
 
+      Example for a blank/template docx (no /body/p[...] yet):
+      {"commands":[{"command":"add","parent":"/body","type":"paragraph","props":{"text":"Placeholder / template for software development / procurement progress report"}}]}
+
       Rules:
       - Use only paths that appear in the annotated view. Never invent paths.
       - Keep edits inside the scope of the user's instruction.
