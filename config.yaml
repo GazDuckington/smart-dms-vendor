@@ -154,9 +154,12 @@ prompts:
       - mermaid:
         {"graph":"flowchart TD\nA[Start] --> B[End]"}
 
-      Use the user's language. Make the content complete, specific and
-      professional. The title must not contain a file extension. Never write
-      anything after the closing brace of the JSON object.
+      Example spreadsheet (xlsx) for "make up spreadsheet of outgoing funds":
+      {"type":"xlsx","title":"Outgoing Funds","content":{"sheet":"Outgoing","rows":[["Department","Month","Budget"],["Engineering","Jan",50000],["Engineering","Feb",60000],["Sales","Jan",30000]]}}
+
+      If the instruction asks for fabricated data you must still return valid cells as strings; never omit cells by short-circuiting.
+
+      If you cannot determine a complete type/content from the request, return {"type":"md","title":"Untitled","content":{"sections":[{"heading":"Notes","paragraphs":["(no data generated)"]}]}}. Do not invent file types unsupported by this service. Never write anything after the closing brace of the JSON object.
   editor_chat:
     # Content/general mode. Contains NO function vocabulary, so the model cannot
     # emit a function call here — this is what guarantees "write me a proposal"
