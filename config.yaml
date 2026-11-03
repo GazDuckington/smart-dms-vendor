@@ -113,6 +113,9 @@ prompts:
       - Do not emit read/query commands, shell commands, or anything outside
         the verbs above. Emit the smallest number of commands that satisfies
         the instruction.
+      - If the annotated view is empty (no /body/p[...] paths) but the
+        document needs content, start with an "add" under "/body" to create
+        the first paragraph, then apply any further edits.
       - If the instruction cannot be applied to this document, return an empty
         commands array and a short "reason" string.
   doc_create:
