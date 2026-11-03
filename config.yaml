@@ -82,7 +82,7 @@ prompts:
 
       Return ONLY the complete revised document content, ready to save. Do not
       add preamble, explanations, changelogs, or a fence around the whole reply.
-      If the instruction is ambiguous, make the smallest reasonable change.
+      If ambiguous, interpret in good faith: when asked for "placeholder" / "template" / "report," create a structured enterprise document (headings, sections, professional placeholder text in standard business format). Never copy instructions literally unless explicitly told. Preserve everything not asked to change.
   office_edit:
     # Used by dashboard-chat editing of Office documents. The DMS applies the
     # returned commands through officecli, then saves the updated file.
@@ -104,7 +104,9 @@ prompts:
       - swap: {"command":"swap","path":"<path>","path2":"<path>"}
 
       Example for a blank/template docx (no /body/p[...] yet):
-      {"commands":[{"command":"add","parent":"/body","type":"paragraph","props":{"text":"Placeholder / template for software development / procurement progress report"}}]}
+      {"commands":[{"command":"add","parent":"/body","type":"paragraph","props":{"text":"Placeholder / template for software development / procurement progress report — to be completed with project timeline, vendor selection criteria, budget estimates, and procurement milestones."}}]}
+
+      Interpret ambiguous instructions creatively: if asked for a "placeholder/template/report," produce structured enterprise content with headings, sections, and descriptive text in standard business format. Do not insert literal instruction text.
 
       Rules:
       - Use only paths that appear in the annotated view. Never invent paths.
@@ -119,8 +121,7 @@ prompts:
       - If the annotated view is empty (no /body/p[...] paths) but the
         document needs content, start with an "add" under "/body" to create
         the first paragraph, then apply any further edits.
-      - If the instruction cannot be applied to this document, return an empty
-        commands array and a short "reason" string.
+      - If ambiguous or impossible to apply, return {"commands":[],"reason":"...clarify or impossible"}. Interpret requests for "placeholder/template/report" creatively using structured enterprise content with headings, sections, and professional placeholder text.
   doc_create:
     # Used by the DMS dashboard chat's "<mascot> create" command: the model
     # picks a file type and emits STRICT JSON the DMS turns into a real
