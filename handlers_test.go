@@ -2,9 +2,13 @@ package main
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strconv"
 	"testing"
 
@@ -654,4 +658,134 @@ func TestAdminTenantCORS(t *testing.T) {
 
 func itoa(n uint) string {
 	return strconv.FormatUint(uint64(n), 10)
+}
+
+func TestAdminOKRejectsEmptyKey(t *testing.T) {
+	a := &app{adminKey: ""}
+	req := httptest.NewRequest(http.MethodPost, "/v1/agent/edit", nil)
+	req.Header.Set("X-API-Key", "")
+	if a.adminOK(req) {
+		t.Fatal("empty admin key must not authorize a request")
+	}
+}
+
+func TestAgentEditRequiresAuth(t *testing.T) {
+	a, _ := testApp(t, []ModelConfig{{ID: "gpt-mini", Kind: "chat", Provider: "openai"}})
+	w := doJSON(t, a.routes(), "POST", "/v1/agent/edit", "", map[string]any{
+		"command": "view", "doc_path": "/tmp/nope.docx",
+	})
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d body=%s", w.Code, w.Body.String())
+	}
+}
+
+func TestAgentEditInlineBatchSavesChanges(t *testing.T) {
+	bin, err := exec.LookPath("officecli")
+	if err != nil {
+		if _, statErr := os.Stat("./officecli"); statErr != nil {
+			t.Skip("officecli binary not available")
+		}
+		bin = "./officecli"
+	}
+	dir := t.TempDir()
+	srcPath := filepath.Join(dir, "sample.docx")
+	if out, err := exec.Command(bin, "create", srcPath, "--json").CombinedOutput(); err != nil {
+		t.Skipf("officecli create failed: %v (%s)", err, out)
+	}
+	raw, err := os.ReadFile(srcPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	a, tenant := testApp(t, []ModelConfig{{ID: "gpt-mini", Kind: "chat", Provider: "openai"}})
+	w := doJSON(t, a.routes(), "POST", "/v1/agent/edit", tenant.Key, map[string]any{
+		"command":        "batch",
+		"commands":       []map[string]any{{"command": "add", "parent": "/body", "type": "paragraph", "props": map[string]any{"text": "Hello from batch"}}},
+		"filename":       "sample.docx",
+		"content_b64":    base64.StdEncoding.EncodeToString(raw),
+		"return_content": true,
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d body=%s", w.Code, w.Body.String())
+	}
+	var resp struct {
+		ContentB64 string `json:"content_b64"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := base64.StdEncoding.DecodeString(resp.ContentB64)
+	if err != nil || len(updated) == 0 {
+		t.Fatalf("bad updated content: %v", err)
+	}
+
+	// Re-open the returned bytes to prove the batch was flushed to disk before
+	// the temp workspace was removed.
+	outPath := filepath.Join(dir, "updated.docx")
+	if err := os.WriteFile(outPath, updated, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	view, err := exec.Command(bin, "view", outPath, "annotated", "--json").Output()
+	if err != nil {
+		t.Fatalf("officecli view: %v", err)
+	}
+	var parsed struct {
+		Data struct {
+			Content string `json:"content"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(view, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains([]byte(parsed.Data.Content), []byte("Hello from batch")) {
+		t.Fatalf("updated document does not contain the batch edit: %q", parsed.Data.Content)
+	}
+}
+
+func TestAgentEditInlineBytes(t *testing.T) {
+	bin, err := exec.LookPath("officecli")
+	if err != nil {
+		// go test runs in the package dir; the committed binary is not on PATH.
+		if _, statErr := os.Stat("./officecli"); statErr != nil {
+			t.Skip("officecli binary not available")
+		}
+		bin = "./officecli"
+	}
+	dir := t.TempDir()
+	docPath := filepath.Join(dir, "sample.docx")
+	if out, err := exec.Command(bin, "create", docPath, "--json").CombinedOutput(); err != nil {
+		t.Skipf("officecli create failed: %v (%s)", err, out)
+	}
+	raw, err := os.ReadFile(docPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	a, tenant := testApp(t, []ModelConfig{{ID: "gpt-mini", Kind: "chat", Provider: "openai"}})
+	w := doJSON(t, a.routes(), "POST", "/v1/agent/edit", tenant.Key, map[string]any{
+		"command":        "view",
+		"args":           []string{"annotated"},
+		"filename":       "sample.docx",
+		"content_b64":    base64.StdEncoding.EncodeToString(raw),
+		"return_content": true,
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d body=%s", w.Code, w.Body.String())
+	}
+	var resp struct {
+		ContentB64 string          `json:"content_b64"`
+		Output     json.RawMessage `json:"output"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.ContentB64 == "" {
+		t.Fatal("expected updated content_b64")
+	}
+	if _, err := base64.StdEncoding.DecodeString(resp.ContentB64); err != nil {
+		t.Fatalf("content_b64 is not valid base64: %v", err)
+	}
+	if len(resp.Output) == 0 {
+		t.Fatal("expected officecli output")
+	}
 }

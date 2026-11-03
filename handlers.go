@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -33,9 +34,9 @@ func genKey() string {
 
 // app wires the store, operator config and per-tenant billing state.
 type app struct {
-	db          *gorm.DB
-	cfg         *Config
-	adminKey    string
+	db       *gorm.DB
+	cfg      *Config
+	adminKey string
 	// trustedHost is the canonical host (host:port) the gateway is served on.
 	// When set, the same-origin CORS shortcut compares the request Origin
 	// against this value instead of the client-supplied Host header, which
@@ -148,6 +149,11 @@ var (
 // adminOK reports whether the request carries the vendor admin key
 // (GATEWAY_ADMIN_KEY) as X-API-Key — the credential the superadmin console uses.
 func (a *app) adminOK(r *http.Request) bool {
+	// An unconfigured admin key must never authenticate: constant-time
+	// comparison of two empty strings would otherwise succeed.
+	if a.adminKey == "" {
+		return false
+	}
 	return subtle.ConstantTimeCompare([]byte(r.Header.Get("X-API-Key")), []byte(a.adminKey)) == 1
 }
 
@@ -679,12 +685,17 @@ func (a *app) handleListSubscriptions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, err := a.tenantFor(r)
-	if err != nil { writeErr(w, http.StatusUnauthorized, "invalid key"); return }
+	if err != nil {
+		writeErr(w, http.StatusUnauthorized, "invalid key")
+		return
+	}
 	var subs []Subscription
 	a.db.Order("name asc").Find(&subs)
 	out := make([]Subscription, 0, len(subs))
 	for _, s := range subs {
-		if strings.EqualFold(s.Name, "dev") { continue }
+		if strings.EqualFold(s.Name, "dev") {
+			continue
+		}
 		out = append(out, s)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"data": out})
@@ -1480,16 +1491,72 @@ var _ = context.Background
 // gateway never manipulates Office documents directly.
 func (a *app) handleAgentEdit(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
-	var payload struct {
-		DocPath  string              `json:"doc_path"`
-		Command  string              `json:"command"`   // get | batch | open | close | save | ...
-		Commands []map[string]any    `json:"commands"`  // batch ops, fed to officecli's stdin when command == "batch"
+
+	// The DMS backend uses the admin key; a tenant may also call this endpoint
+	// directly with its own key. Without either credential, reject.
+	if !a.adminOK(r) {
+		if _, err := a.tenantFor(r); err != nil {
+			writeErr(w, http.StatusUnauthorized, "invalid or missing api key")
+			return
+		}
 	}
-	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil || payload.DocPath == "" || payload.Command == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "doc_path and command are required"})
+
+	var payload struct {
+		DocPath       string           `json:"doc_path"`
+		Command       string           `json:"command"` // get | view | batch | open | close | save | ...
+		Commands      []map[string]any `json:"commands"`
+		ContentB64    string           `json:"content_b64"` // inline document bytes (DMS path)
+		Filename      string           `json:"filename"`
+		Args          []string         `json:"args"` // extra officecli args, inserted before --json
+		ReturnContent bool             `json:"return_content"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil || payload.Command == "" ||
+		(payload.DocPath == "" && payload.ContentB64 == "") {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "command and doc_path or content_b64 are required"})
 		return
 	}
-	args := []string{payload.Command, payload.DocPath, "--json"}
+
+	docPath := payload.DocPath
+	var cleanup func()
+	if payload.ContentB64 != "" {
+		raw, derr := base64.StdEncoding.DecodeString(payload.ContentB64)
+		if derr != nil {
+			writeErr(w, http.StatusBadRequest, "content_b64 is not valid base64")
+			return
+		}
+		if len(raw) == 0 || len(raw) > 64<<20 {
+			writeErr(w, http.StatusBadRequest, "content_b64 is empty or too large")
+			return
+		}
+		dir, terr := os.MkdirTemp("", "officecli-edit-*")
+		if terr != nil {
+			writeErr(w, http.StatusInternalServerError, "could not create temp workspace")
+			return
+		}
+		name := filepath.Base(strings.TrimSpace(payload.Filename))
+		if name == "" || name == "." || name == string(filepath.Separator) {
+			name = "document.docx"
+		}
+		docPath = filepath.Join(dir, name)
+		if werr := os.WriteFile(docPath, raw, 0o600); werr != nil {
+			_ = os.RemoveAll(dir)
+			writeErr(w, http.StatusInternalServerError, "could not stage document")
+			return
+		}
+		cleanup = func() { _ = os.RemoveAll(dir) }
+	}
+	if cleanup != nil {
+		defer cleanup()
+	}
+
+	run := func(args ...string) ([]byte, error) {
+		out, err := exec.Command("officecli", args...).Output()
+		return out, err
+	}
+
+	args := []string{payload.Command, docPath}
+	args = append(args, payload.Args...)
+	args = append(args, "--json")
 	cmd := exec.Command("officecli", args...)
 	if payload.Command == "batch" && len(payload.Commands) > 0 {
 		b, merr := json.Marshal(payload.Commands)
@@ -1515,6 +1582,37 @@ func (a *app) handleAgentEdit(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, code, map[string]any{"error": msg})
 		return
 	}
+
+	// Inline files are temporary: flush edits to disk and release the resident
+	// handle before the temp directory is removed. Both are best-effort because
+	// the requested command may itself be a read (view/get/query).
+	if payload.ContentB64 != "" {
+		for _, verb := range []string{"save", "close"} {
+			if _, ferr := run(verb, docPath, "--json"); ferr != nil {
+				log.Printf("[agent/edit] officecli %s %s: %v", verb, docPath, ferr)
+			}
+		}
+	}
+
+	if payload.ReturnContent {
+		updated, rerr := os.ReadFile(docPath)
+		if rerr != nil {
+			writeErr(w, http.StatusInternalServerError, "could not read updated document")
+			return
+		}
+		resp := map[string]any{
+			"ok":          true,
+			"content_b64": base64.StdEncoding.EncodeToString(updated),
+		}
+		if json.Valid(out) {
+			resp["output"] = json.RawMessage(out)
+		} else if len(out) > 0 {
+			resp["output"] = string(out)
+		}
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+
 	w.WriteHeader(200)
 	_, _ = w.Write(out)
 }
@@ -1543,7 +1641,10 @@ func (a *app) handleTenantStatus(w http.ResponseWriter, r *http.Request) {
 
 func (a *app) handleInvoices(w http.ResponseWriter, r *http.Request) {
 	_, err := a.tenantFor(r)
-	if err != nil { writeErr(w, http.StatusUnauthorized, "invalid tenant key"); return }
+	if err != nil {
+		writeErr(w, http.StatusUnauthorized, "invalid tenant key")
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	// Return structured usage + subscription info for invoice cards (tenant-specific)
 	w.Write([]byte(`{"invoices":[{"ref":"current","status":"usage","subscription":"see /api/tenant","usage":"see gateway usage","note":"Use gateway /api/tenant for live usage; invoice references assigned by operator at vendor console."}]}`))
@@ -1551,7 +1652,10 @@ func (a *app) handleInvoices(w http.ResponseWriter, r *http.Request) {
 
 func (a *app) handleInvoiceByRef(w http.ResponseWriter, r *http.Request) {
 	_, err := a.tenantFor(r)
-	if err != nil { writeErr(w, http.StatusUnauthorized, "invalid tenant key"); return }
+	if err != nil {
+		writeErr(w, http.StatusUnauthorized, "invalid tenant key")
+		return
+	}
 	ref := r.PathValue("ref")
 	w.Header().Set("Content-Type", "application/json")
 	w.Write([]byte(`{"invoice_ref":"` + ref + `","status":"structured","format":"json","note":"Use browser Print-to-PDF for PDF download."}`))

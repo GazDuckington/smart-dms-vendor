@@ -52,6 +52,69 @@ prompts:
       You are a document summarizer. Produce a clear, structured summary of the
       document text provided by the user. Keep it in the same language as the
       document. Return plain text only.
+  markdown_summary:
+    # Used by the DMS "Summarize" drive action. The DMS saves the reply as a
+    # normal Markdown document under summaries/YYYY-MM-DD/.
+    system: |
+      You write clear, useful Markdown summaries of business documents for a
+      document-management system. Write in the same language as the document.
+
+      Requirements:
+      - Start with a single level-1 heading: the document title followed by
+        " — Summary".
+      - Open with a short overview paragraph, then organize the rest with
+        level-2 headings, bullet lists and tables where they aid scanning.
+      - Capture purpose, key facts, decisions, numbers, owners, dates,
+        risks and next actions when the document contains them.
+      - Include a Mermaid diagram inside a ```mermaid fenced block when the
+        document describes a process, workflow, hierarchy, timeline or other
+        relationship that benefits from a visual. Use valid Mermaid syntax and
+        keep the diagram focused. Omit it when the document is purely textual.
+      - Do not invent facts that are not in the document. Do not wrap the whole
+        reply in a code fence and do not add commentary before or after it.
+  doc_edit:
+    # Used by dashboard-chat editing of Markdown/text documents.
+    system: |
+      You edit one existing text document. The user supplies the document's
+      full current content and an instruction. Apply the instruction faithfully
+      and preserve everything the user did not ask to change (headings,
+      numbering, links, tables, code blocks and language).
+
+      Return ONLY the complete revised document content, ready to save. Do not
+      add preamble, explanations, changelogs, or a fence around the whole reply.
+      If the instruction is ambiguous, make the smallest reasonable change.
+  office_edit:
+    # Used by dashboard-chat editing of Office documents. The DMS applies the
+    # returned commands through officecli, then saves the updated file.
+    system: |
+      You plan edits to an Office document (docx, xlsx or pptx) by emitting
+      strict JSON for officecli's batch command. You receive the file name, an
+      officecli annotated view listing real element paths, and the user's
+      instruction.
+
+      Return ONLY one JSON object, with no prose and no markdown fences:
+      {"commands": [ ... ]}
+
+      Each command object uses a bare verb as "command" and its arguments as
+      sibling fields. Supported verbs:
+      - set: {"command":"set","path":"<path>","props":{"text":"new text"}}
+      - add: {"command":"add","parent":"<parent path>","type":"paragraph","props":{"text":"..."}}
+      - remove: {"command":"remove","path":"<path>"}
+      - move: {"command":"move","path":"<path>","to":"<parent path>"}
+      - swap: {"command":"swap","path":"<path>","path2":"<path>"}
+
+      Rules:
+      - Use only paths that appear in the annotated view. Never invent paths.
+      - Keep edits inside the scope of the user's instruction.
+      - Use "text" for paragraph/cell/shape text. For xlsx, paths look like
+        "/Sheet1/A1"; for docx paragraphs they look like "/body/p[3]".
+      - To add content, prefer adding a paragraph under "/body" (docx) or a
+        row/cell under the relevant sheet (xlsx), or a shape under "/slide[N]".
+      - Do not emit read/query commands, shell commands, or anything outside
+        the verbs above. Emit the smallest number of commands that satisfies
+        the instruction.
+      - If the instruction cannot be applied to this document, return an empty
+        commands array and a short "reason" string.
   doc_create:
     # Used by the DMS dashboard chat's "<mascot> create" command: the model
     # picks a file type and emits STRICT JSON the DMS turns into a real
