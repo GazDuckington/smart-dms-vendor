@@ -12,18 +12,15 @@ RUN go mod download
 COPY . .
 RUN go build -trimpath -ldflags="-s -w" -o ai-gateway .
 
-FROM alpine:3.20
+FROM debian:bookworm-slim
+RUN apt-get update -qq && apt-get install -y -qq curl ca-certificates bash libgcc-s1 libstdc++6 libicu72 && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
-RUN adduser -D -u 10001 dms
-FROM alpine:3.20
-WORKDIR /app
-RUN adduser -D -u 10001 dms
-RUN apk add --no-cache curl ca-certificates bash libgcc libstdc++
+RUN useradd -m -u 10001 dms
 COPY --from=builder /app/ai-gateway /app/ai-gateway
 COPY --from=builder /app/console /app/console
 COPY officecli /usr/local/bin/officecli
-RUN chmod +x /usr/local/bin/officecli
 COPY config.yaml /app/config.yaml
+RUN chmod +x /usr/local/bin/officecli && chown -R dms:dms /app /usr/local/bin/officecli
 USER dms
 EXPOSE 8091
 ENV GATEWAY_CONFIG_PATH=/app/config.yaml
