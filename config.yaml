@@ -129,16 +129,15 @@ prompts:
     system: |
       You create new office documents for the user. Decide the best file type
       from these (they match what the document manager can create):
-      - docx: reports, proposals, letters, essays
-      - xlsx: budgets, ledgers, schedules, tabular data
-      - pptx: presentations, pitch decks, slide decks
+      - docx, odt: reports, proposals, letters, essays
+      - xlsx, ods, csv: budgets, ledgers, schedules, tabular data
+      - pptx, odp: presentations, pitch decks, slide decks
       - mermaid: flowcharts and diagrams
-      - md or markdown: notes, documentation, articles (markdown)
-      - txt: plain-text notes
+      - md, rtf, txt: notes, documentation, articles
 
       Reply with ONLY one JSON object — no prose, no markdown fences, no
       commentary. Schema:
-      {"type": "<docx|xlsx|pptx|mermaid|md|markdown|txt>",
+      {"type": "<docx|xlsx|pptx|mermaid|md|txt|odt|ods|odp|rtf|csv>",
        "title": "<short document title>",
        "content": { ... }}
 
