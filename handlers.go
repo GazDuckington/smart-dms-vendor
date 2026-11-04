@@ -1579,6 +1579,21 @@ func (a *app) handleAgentEdit(w http.ResponseWriter, r *http.Request) {
 				msg += ": " + strings.TrimSpace(string(ee.Stderr))
 			}
 		}
+		// officecli reports structured failures on STDOUT (with --json), not
+		// stderr. Include it so the tenant/user sees the real cause instead of
+		// a bare "exit status 1".
+		if detail := strings.TrimSpace(string(out)); detail != "" {
+			const maxDetail = 1200
+			if len(detail) > maxDetail {
+				detail = detail[:maxDetail] + "…"
+			}
+			msg += ": " + detail
+		}
+		if payload.Command == "batch" && len(payload.Commands) > 0 {
+			if b, merr := json.Marshal(payload.Commands); merr == nil {
+				log.Printf("[agent/edit] batch failed: %s; commands=%.3000s", msg, b)
+			}
+		}
 		writeJSON(w, code, map[string]any{"error": msg})
 		return
 	}

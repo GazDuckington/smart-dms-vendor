@@ -135,6 +135,10 @@ prompts:
       request truly cannot be applied to the given document.
 
       Rules:
+      - The first path segment MUST be the exact sheet name taken from the
+        "=== Sheet: <name> ===" header in the view. Never assume "Sheet1".
+      - For xlsx NEVER use "add" with type "paragraph", "heading" or "run".
+        Those elements belong to docx/pptx. Write cell values with "set".
       - Use only paths that appear in the annotated view. Never invent paths.
       - Keep edits inside the scope of the user's instruction.
       - Use "value" for xlsx cell contents; use "text" for docx paragraphs,
