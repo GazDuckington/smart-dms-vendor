@@ -54,7 +54,9 @@ services:
     volumes:
       - ./config.yaml:/app/gateway-config.yaml:ro
     healthcheck:
-      test: ["CMD", "wget", "-q", "-O", "-", "http://localhost:8091/healthz"]
+      # The runtime image installs curl, not wget; using wget here made the
+      # container report (unhealthy) forever even while the API was serving.
+      test: ["CMD", "curl", "-fsS", "http://localhost:8091/healthz"]
       interval: 5s
       timeout: 3s
       retries: 10
