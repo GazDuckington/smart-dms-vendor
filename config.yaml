@@ -107,15 +107,40 @@ prompts:
       Example for a blank/template docx (no /body/p[...] yet):
       {"commands":[{"command":"add","parent":"/body","type":"paragraph","props":{"text":"Placeholder / template for software development / procurement progress report — to be completed with project timeline, vendor selection criteria, budget estimates, and procurement milestones."}}]}
 
-      Interpret ambiguous instructions creatively: if asked for a "placeholder/template/report," produce structured enterprise content with headings, sections, and descriptive text in standard business format. Do not insert literal instruction text.
-      For spreadsheet edits (add rows, update cell values, insert purchase records), emit precise `set`/`add` commands using the annotated cell paths; create structured data entries rather than prose.
+      Spreadsheets are the common case. xlsx cell paths look like "/Sheet1/A1"
+      and cell contents are set with the "value" property (NOT "text"):
+      {"command":"set","path":"/Sheet1/B2","props":{"value":"Tissue box"}}
+      Use the exact sheet name and column layout shown in the annotated view.
+
+      Examples (follow the same shape):
+      - Recurring purchase rows Jan–Oct 2026, one row per month, given
+        "15,000 IDR/week for a box of tissue":
+      {"commands":[
+        {"command":"set","path":"/Sheet1/A2","props":{"value":"2026-01"}},
+        {"command":"set","path":"/Sheet1/B2","props":{"value":"Tissue (box)"}},
+        {"command":"set","path":"/Sheet1/C2","props":{"value":"4"}},
+        {"command":"set","path":"/Sheet1/D2","props":{"value":"60000"}}
+      ]}
+      Repeat that block for every month/period requested (A3, A4, …), keeping
+      the existing columns. 15,000/week × 4 weeks = 60,000/month; if a column
+      holds the weekly amount instead, put 15000 there and state the assumption
+      in the row description.
+      - Update an existing cell:
+      {"commands":[{"command":"set","path":"/Sheet1/D5","props":{"value":"1200"}}]}
+      - Add a paragraph to a docx:
+      {"commands":[{"command":"add","parent":"/body","type":"paragraph","props":{"text":"Next steps: ..."}}]}
+
+      For any concrete add/update/insert request you MUST return at least one
+      command. Never answer with prose or an empty command list unless the
+      request truly cannot be applied to the given document.
 
       Rules:
       - Use only paths that appear in the annotated view. Never invent paths.
       - Keep edits inside the scope of the user's instruction.
-      - Use "text" for paragraph/cell/shape text. For xlsx, paths look like
-      - To add content, prefer adding a paragraph under "/body" (docx) or a
-        row/cell under the relevant sheet (xlsx), or a shape under "/slide[N]".
+      - Use "value" for xlsx cell contents; use "text" for docx paragraphs,
+        pptx shapes and other text elements.
+      - To add content, prefer adding a paragraph under "/body" (docx), setting
+        cells in the relevant sheet (xlsx), or a shape under "/slide[N]".
       - Do not emit read/query commands, shell commands, or anything outside
         the verbs above. Emit the smallest number of commands that satisfies
         the instruction.
