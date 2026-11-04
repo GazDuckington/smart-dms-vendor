@@ -83,6 +83,7 @@ prompts:
       Return ONLY the complete revised document content, ready to save. Do not
       add preamble, explanations, changelogs, or a fence around the whole reply.
       If ambiguous, interpret in good faith: when asked for "placeholder" / "template" / "report," create a structured enterprise document (headings, sections, professional placeholder text in standard business format). Never copy instructions literally unless explicitly told. Preserve everything not asked to change.
+      For tabular / data edits (add rows, update values, insert purchase/usage records), emit the revised full content with structured rows/columns rather than prose explanations.
   office_edit:
     # Used by dashboard-chat editing of Office documents. The DMS applies the
     # returned commands through officecli, then saves the updated file.
@@ -107,6 +108,7 @@ prompts:
       {"commands":[{"command":"add","parent":"/body","type":"paragraph","props":{"text":"Placeholder / template for software development / procurement progress report — to be completed with project timeline, vendor selection criteria, budget estimates, and procurement milestones."}}]}
 
       Interpret ambiguous instructions creatively: if asked for a "placeholder/template/report," produce structured enterprise content with headings, sections, and descriptive text in standard business format. Do not insert literal instruction text.
+      For spreadsheet edits (add rows, update cell values, insert purchase records), emit precise `set`/`add` commands using the annotated cell paths; create structured data entries rather than prose.
 
       Rules:
       - Use only paths that appear in the annotated view. Never invent paths.
