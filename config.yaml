@@ -114,18 +114,6 @@ prompts:
       - Use only paths that appear in the annotated view. Never invent paths.
       - Keep edits inside the scope of the user's instruction.
       - Use "text" for paragraph/cell/shape text. For xlsx, paths look like
-  # Human prompt examples for inference (add to vendor logs / context):
-  # "kori edit Quarterly-Report.docx to add tissue purchase 15 IDR/week Feb-Oct 2026"
-  # -> interpret as structured edit: find table row for purchases, insert/modify cells with quantity, price, period; emit JSON commands using annotated view paths.
-  # "add placeholder for software development progress report" (blank docx)
-  # -> emit add command with /body paragraph containing structured headings + placeholder sections; do not output instruction text.
-  # "create spreadsheet quarterly report" (no format specified)
-  # -> infer xlsx target; generate structured sheet with title, months, department columns, values; save as .xlsx.
-  # "compare doc 15 with summary" / "extract approval section" / "translate to Spanish"
-  # -> identify action verb; route to correct macro (compare/extract/translate); use document synthesis (docBlob + selectedBlob + allBlob) for context.
-  # "summarize this document in markdown with mermaid" -> generate Markdown + Mermaid; save under summaries/YYYY-MM-DD/; re-index.
-
-        "/Sheet1/A1"; for docx paragraphs they look like "/body/p[3]".
       - To add content, prefer adding a paragraph under "/body" (docx) or a
         row/cell under the relevant sheet (xlsx), or a shape under "/slide[N]".
       - Do not emit read/query commands, shell commands, or anything outside
@@ -204,4 +192,17 @@ prompts:
     # strip the phrase from the message. Change "kori" to any name here; empty
     # = never allow function calls from the editor chat.
     mascot_name: "kori"
+
+
+# Human prompt examples for inference (vendor context / logs)
+# "kori edit Quarterly-Report.docx to add tissue purchase 15 IDR/week Feb-Oct 2026"
+# -> structured edit: find table row, insert/modify cells; emit JSON commands
+# "add placeholder for software development progress report" (blank docx)
+# -> emit add command with /body paragraph + structured headings
+# "create spreadsheet quarterly report" (no format specified)
+# -> infer xlsx target; structured sheet with title/month/dept/values
+# "compare doc 15 with summary" / "extract approval" / "translate to Spanish"
+# -> identify verb; route to macro (compare/extract/translate); use doc synthesis (docBlob/selectedBlob/allBlob)
+# "summarize this document in markdown with mermaid"
+# -> Markdown + Mermaid; save summaries/YYYY-MM-DD/; re-index
 
