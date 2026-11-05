@@ -29,6 +29,20 @@ type ModelConfig struct {
 // DMS references tasks by id; the exact wording is never client-controlled.
 type PromptTemplate struct {
 	System string `yaml:"system"`
+	// Model, when non-empty, pins the task to a specific chat model regardless
+	// of the model the client requested. Structured tasks (office_edit) use it
+	// to get a stronger model without every tenant having to know which one.
+	Model string `yaml:"model"`
+	// Temperature overrides the provider default. Pointer so an explicit 0
+	// (fully deterministic planning) is distinguishable from "unset".
+	Temperature *float64 `yaml:"temperature"`
+	// NumCtx caps the model's context window (Ollama). 0 = provider default.
+	NumCtx int `yaml:"num_ctx"`
+	// NumPredict caps generated tokens. 0 = provider default.
+	NumPredict int `yaml:"num_predict"`
+	// Format requests structured output: "json" enables Ollama JSON mode (and
+	// OpenAI response_format=json_object). Empty = ordinary text.
+	Format string `yaml:"format"`
 	// MascotName, when non-empty, is the editor chatbot's name. It builds the
 	// edit phrase "<mascot> edit to": when the user's latest message contains
 	// that phrase (case-insensitive, punctuation-tolerant), the DS AI plugin's

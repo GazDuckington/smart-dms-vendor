@@ -137,6 +137,57 @@ func TestChatMetersAndPrices(t *testing.T) {
 	}
 }
 
+func TestOfficeEditTaskPinsModelAndJSONMode(t *testing.T) {
+	var got map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&got)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": `{"commands":[]}`}}},
+			"usage":   map[string]any{"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
+		})
+	}))
+	t.Cleanup(srv.Close)
+
+	a, tenant := testApp(t, []ModelConfig{
+		{ID: "default-model", Kind: "chat", Provider: "openai"},
+		{ID: "strong-model", Kind: "chat", Provider: "openai"},
+	})
+	a.cfg.Providers["openai"] = ProviderConfig{BaseURL: srv.URL, APIKeyEnv: "X"}
+	zero := 0.0
+	a.cfg.Prompts["office_edit"] = PromptTemplate{
+		System:      "plan edits",
+		Model:       "strong-model",
+		Temperature: &zero,
+		NumCtx:      8192,
+		NumPredict:  2048,
+		Format:      "json",
+	}
+	w := doJSON(t, a.routes(), "POST", "/v1/chat/completions", tenant.Key, map[string]any{
+		"model": "default-model", "task": "office_edit",
+		"messages": []map[string]string{{"role": "user", "content": "add a row"}},
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d body=%s", w.Code, w.Body.String())
+	}
+	if got["model"] != "strong-model" {
+		t.Fatalf("model = %v, want the task-pinned model", got["model"])
+	}
+	if temp, _ := got["temperature"].(float64); temp != 0 {
+		t.Fatalf("temperature = %v, want 0", got["temperature"])
+	}
+	if mt, _ := got["max_tokens"].(float64); mt != 2048 {
+		t.Fatalf("max_tokens = %v, want 2048", got["max_tokens"])
+	}
+	rf, _ := got["response_format"].(map[string]any)
+	if rf["type"] != "json_object" {
+		t.Fatalf("response_format = %v, want json_object", got["response_format"])
+	}
+	msgs, _ := got["messages"].([]any)
+	if len(msgs) < 2 {
+		t.Fatalf("messages = %v, want the task system prompt injected", msgs)
+	}
+}
+
 func TestEmbedMetersInput(t *testing.T) {
 	srv := fakeOpenAI(t)
 	a, tenant := testApp(t, []ModelConfig{

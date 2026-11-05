@@ -12,10 +12,20 @@ import (
 	"time"
 )
 
+// ChatOptions carries optional per-task sampling and structured-output settings
+// configured on the request's prompt template. Zero values leave the provider
+// default untouched.
+type ChatOptions struct {
+	Temperature *float64
+	NumCtx      int
+	NumPredict  int
+	Format      string
+}
+
 // provider routes a model call to a backend the vendor controls. Every backend
 // returns token counts so the gateway can meter and price the call.
 type provider interface {
-	Chat(ctx context.Context, baseURL, apiKey, model string, messages []msg, stream bool, onToken func(string)) (content string, in, out int64, err error)
+	Chat(ctx context.Context, baseURL, apiKey, model string, messages []msg, stream bool, opts ChatOptions, onToken func(string)) (content string, in, out int64, err error)
 	Embed(ctx context.Context, baseURL, apiKey, model string, inputs []string) (vecs [][]float32, in int64, err error)
 }
 
@@ -34,8 +44,26 @@ var httpClient = &http.Client{Timeout: 15 * time.Minute}
 
 type ollamaProvider struct{}
 
-func (ollamaProvider) Chat(ctx context.Context, baseURL, _, model string, messages []msg, stream bool, onToken func(string)) (string, int64, int64, error) {
+func (ollamaProvider) Chat(ctx context.Context, baseURL, _, model string, messages []msg, stream bool, opts ChatOptions, onToken func(string)) (string, int64, int64, error) {
 	body := map[string]any{"model": model, "messages": messages, "stream": stream}
+	if opts.Format != "" {
+		// Ollama's JSON mode constrains the reply to a single JSON value, which
+		// removes the most common small-model failure (prose around the plan).
+		body["format"] = opts.Format
+	}
+	options := map[string]any{}
+	if opts.Temperature != nil {
+		options["temperature"] = *opts.Temperature
+	}
+	if opts.NumCtx > 0 {
+		options["num_ctx"] = opts.NumCtx
+	}
+	if opts.NumPredict > 0 {
+		options["num_predict"] = opts.NumPredict
+	}
+	if len(options) > 0 {
+		body["options"] = options
+	}
 	payload, _ := json.Marshal(body)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(baseURL, "/")+"/api/chat", bytes.NewReader(payload))
 	if err != nil {
@@ -127,10 +155,19 @@ func (ollamaProvider) Embed(ctx context.Context, baseURL, _, model string, input
 
 type openAIProvider struct{}
 
-func (openAIProvider) Chat(ctx context.Context, baseURL, apiKey, model string, messages []msg, stream bool, onToken func(string)) (string, int64, int64, error) {
+func (openAIProvider) Chat(ctx context.Context, baseURL, apiKey, model string, messages []msg, stream bool, opts ChatOptions, onToken func(string)) (string, int64, int64, error) {
 	body := map[string]any{"model": model, "messages": messages, "stream": stream}
 	if stream {
 		body["stream_options"] = map[string]any{"include_usage": true}
+	}
+	if opts.Temperature != nil {
+		body["temperature"] = *opts.Temperature
+	}
+	if opts.NumPredict > 0 {
+		body["max_tokens"] = opts.NumPredict
+	}
+	if opts.Format == "json" {
+		body["response_format"] = map[string]any{"type": "json_object"}
 	}
 	payload, _ := json.Marshal(body)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(baseURL, "/")+"/chat/completions", bytes.NewReader(payload))

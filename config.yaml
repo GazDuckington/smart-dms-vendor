@@ -74,6 +74,9 @@ prompts:
         reply in a code fence and do not add commentary before or after it.
   doc_edit:
     # Used by dashboard-chat editing of Markdown/text documents.
+    # Editing rewrites the whole document, so give it a larger context window.
+    num_ctx: 16384
+    temperature: 0.2
     system: |
       You edit one existing text document. The user supplies the document's
       full current content and an instruction. Apply the instruction faithfully
@@ -87,6 +90,13 @@ prompts:
   office_edit:
     # Used by dashboard-chat editing of Office documents. The DMS applies the
     # returned commands through officecli, then saves the updated file.
+    # Structured output matters more than latency here: pin the stronger local
+    # model, force JSON mode and use greedy decoding.
+    model: qwen2.5:7b
+    format: json
+    temperature: 0
+    num_ctx: 8192
+    num_predict: 2048
     system: |
       You plan edits to an Office document (docx, xlsx or pptx) by emitting
       strict JSON for officecli's batch command. You receive the file name, an
@@ -137,8 +147,12 @@ prompts:
       Rules:
       - The first path segment MUST be the exact sheet name taken from the
         "=== Sheet: <name> ===" header in the view. Never assume "Sheet1".
-      - For xlsx NEVER use "add" with type "paragraph", "heading" or "run".
-        Those elements belong to docx/pptx. Write cell values with "set".
+      - For xlsx prefer "set": address the real cells that hold the data. Use
+        "add" only with type "row", "col" or "sheet" when the user explicitly
+        asks to insert one. NEVER use "add" with type "paragraph", "heading" or
+        "run" on a spreadsheet — those elements belong to docx/pptx.
+      - For tabular requests, every record must become its own set of cell
+        writes on consecutive rows. Do not summarise the change in a paragraph.
       - Use only paths that appear in the annotated view. Never invent paths.
       - Keep edits inside the scope of the user's instruction.
       - Use "value" for xlsx cell contents; use "text" for docx paragraphs,

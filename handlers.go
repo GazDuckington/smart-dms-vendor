@@ -7,6 +7,7 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -302,10 +303,21 @@ func (a *app) handleChat(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid body")
 		return
 	}
+	tpl := a.cfg.Prompts[in.Task]
 	m := a.cfg.model(in.Model)
 	if m == nil || m.Kind != "chat" {
 		writeErr(w, http.StatusBadRequest, "unknown chat model: "+in.Model)
 		return
+	}
+	// Task-level model override: structured edits often need a stronger model
+	// than the tenant's default chat model. An unknown override is not fatal —
+	// fall back to the requested model and record why.
+	if tpl.Model != "" {
+		if om := a.cfg.model(tpl.Model); om != nil && om.Kind == "chat" {
+			m = om
+		} else {
+			log.Printf("[chat] task %q pins unknown model %q; using %q", in.Task, tpl.Model, m.ID)
+		}
 	}
 	if len(in.Messages) == 0 {
 		writeErr(w, http.StatusBadRequest, "messages are required")
@@ -346,10 +358,8 @@ func (a *app) handleChat(w http.ResponseWriter, r *http.Request) {
 		msgs = append(msgs, msg{Role: m0.Role, Content: content})
 	}
 	prompt := ""
-	if tpl, ok := a.cfg.Prompts[in.Task]; ok && tpl.System != "" {
-		if !(in.Task == "editor_chat" && editMode) {
-			prompt = tpl.System
-		}
+	if tpl.System != "" && !(in.Task == "editor_chat" && editMode) {
+		prompt = tpl.System
 	}
 	if prompt != "" {
 		lastUser := -1
@@ -380,9 +390,15 @@ func (a *app) handleChat(w http.ResponseWriter, r *http.Request) {
 	}
 	baseURL := a.cfg.providerBaseURL(m.Provider)
 	apiKey := a.cfg.providerAPIKey(m.Provider)
+	opts := ChatOptions{
+		Temperature: tpl.Temperature,
+		NumCtx:      tpl.NumCtx,
+		NumPredict:  tpl.NumPredict,
+		Format:      tpl.Format,
+	}
 
 	if !in.Stream {
-		content, tin, tout, err := prov.Chat(r.Context(), baseURL, apiKey, m.ID, msgs, false, nil)
+		content, tin, tout, err := prov.Chat(r.Context(), baseURL, apiKey, m.ID, msgs, false, opts, nil)
 		if err != nil {
 			writeErr(w, http.StatusBadGateway, err.Error())
 			return
@@ -421,7 +437,7 @@ func (a *app) handleChat(w http.ResponseWriter, r *http.Request) {
 			flusher.Flush()
 		}
 	}
-	_, tin, tout, err := prov.Chat(r.Context(), baseURL, apiKey, m.ID, msgs, true, func(delta string) {
+	_, tin, tout, err := prov.Chat(r.Context(), baseURL, apiKey, m.ID, msgs, true, opts, func(delta string) {
 		writeSSE(map[string]any{
 			"id": "chatcmpl-gw", "object": "chat.completion.chunk", "model": m.ID,
 			"choices": []map[string]any{{
@@ -1510,8 +1526,21 @@ func (a *app) handleAgentEdit(w http.ResponseWriter, r *http.Request) {
 		Args          []string         `json:"args"` // extra officecli args, inserted before --json
 		ReturnContent bool             `json:"return_content"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil || payload.Command == "" ||
-		(payload.DocPath == "" && payload.ContentB64 == "") {
+	// Bound the request before decoding: inline documents arrive base64-encoded,
+	// so a 64 MiB file is ~86 MiB on the wire. Reject anything larger instead of
+	// buffering it all in memory.
+	const maxAgentBody = 96 << 20
+	r.Body = http.MaxBytesReader(w, r.Body, maxAgentBody)
+	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "request body too large"})
+			return
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "command and doc_path or content_b64 are required"})
+		return
+	}
+	if payload.Command == "" || (payload.DocPath == "" && payload.ContentB64 == "") {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "command and doc_path or content_b64 are required"})
 		return
 	}
@@ -1549,15 +1578,29 @@ func (a *app) handleAgentEdit(w http.ResponseWriter, r *http.Request) {
 		defer cleanup()
 	}
 
+	// Bound every officecli invocation. A malformed document or a wedged process
+	// must not hold the gateway (and the tenant's request) open forever.
+	const readTimeout, writeTimeout = 60 * time.Second, 120 * time.Second
+	timeout := readTimeout
+	switch payload.Command {
+	case "batch", "import", "save", "close":
+		timeout = writeTimeout
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), timeout)
+	defer cancel()
+
 	run := func(args ...string) ([]byte, error) {
-		out, err := exec.Command("officecli", args...).Output()
-		return out, err
+		// Cleanup/save runs after the main command may have ended; give it its
+		// own bounded context so a client disconnect cannot skip the flush.
+		cctx, ccancel := context.WithTimeout(context.Background(), readTimeout)
+		defer ccancel()
+		return exec.CommandContext(cctx, "officecli", args...).Output()
 	}
 
 	args := []string{payload.Command, docPath}
 	args = append(args, payload.Args...)
 	args = append(args, "--json")
-	cmd := exec.Command("officecli", args...)
+	cmd := exec.CommandContext(ctx, "officecli", args...)
 	if payload.Command == "batch" && len(payload.Commands) > 0 {
 		b, merr := json.Marshal(payload.Commands)
 		if merr != nil {
@@ -1568,6 +1611,16 @@ func (a *app) handleAgentEdit(w http.ResponseWriter, r *http.Request) {
 	}
 	out, err := cmd.Output()
 	if err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			writeJSON(w, http.StatusGatewayTimeout, map[string]any{
+				"error": fmt.Sprintf("officecli %s timed out after %s", payload.Command, timeout),
+			})
+			return
+		}
+		if errors.Is(ctx.Err(), context.Canceled) {
+			// The caller went away; there is nobody left to answer.
+			return
+		}
 		code := http.StatusBadGateway
 		msg := fmt.Sprintf("officecli failed: %v", err)
 		if ee, ok := err.(*exec.Error); ok && strings.Contains(ee.Name, "officecli") {
