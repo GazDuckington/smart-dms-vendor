@@ -282,7 +282,7 @@ func TestTopup(t *testing.T) {
 
 func TestCORS(t *testing.T) {
 	a, tenant := testApp(t, nil)
-	a.corsOrigins = []string{"http://app.local"}
+	setTenantOrigins(t, a, tenant, []string{"http://app.local"})
 
 	// Allowed origin gets CORS headers.
 	req := httptest.NewRequest(http.MethodGet, "/api/tenant", nil)
@@ -511,7 +511,6 @@ func TestConsoleServed(t *testing.T) {
 
 func TestSameOriginCORS(t *testing.T) {
 	a, tenant := testApp(t, nil)
-	a.corsOrigins = nil // only same-origin allowed
 	req := httptest.NewRequest(http.MethodGet, "/api/tenant", nil)
 	req.Host = "localhost:8091"
 	req.Header.Set("Origin", "http://localhost:8091")
@@ -525,7 +524,7 @@ func TestSameOriginCORS(t *testing.T) {
 
 func TestWildcardCORS(t *testing.T) {
 	a, tenant := testApp(t, nil)
-	a.corsOrigins = []string{"*"} // any origin allowed; key still required
+	setTenantOrigins(t, a, tenant, []string{"*"}) // any origin allowed; key still required
 	for _, origin := range []string{"http://app.local", "http://evil.example:3000"} {
 		req := httptest.NewRequest(http.MethodGet, "/api/tenant", nil)
 		req.Host = "localhost:8091"
@@ -557,7 +556,6 @@ func TestWildcardCORS(t *testing.T) {
 // that follows, which is where origin enforcement happens.
 func TestCORSPreflight(t *testing.T) {
 	a, _ := testApp(t, nil)
-	a.corsOrigins = []string{"http://app.local"}
 	req := httptest.NewRequest(http.MethodOptions, "/api/tenant", nil)
 	req.Host = "localhost:8091"
 	req.Header.Set("Origin", "http://unlisted.example")
@@ -583,56 +581,76 @@ func setTenantOrigins(t *testing.T, a *app, tenant *Tenant, origins []string) {
 	}
 }
 
-// TestPerTenantCORS verifies that a browser origin is allowed when the tenant's
-// own allow-list (or the global list) permits it, and rejected otherwise. The
-// tenant allow-list is tied to the tenant's key: another tenant's list never
-// applies.
-func TestPerTenantCORS(t *testing.T) {
+// TestActiveTenantOriginCORS verifies that the tenants table is the single
+// source of truth: origins of enabled tenants are allowed (including keyless
+// public probes), disabled tenants' origins are dropped immediately, and there
+// is no separate global list to configure.
+func TestActiveTenantOriginCORS(t *testing.T) {
 	a, tenant := testApp(t, nil)
 	setTenantOrigins(t, a, tenant, []string{"http://app-a.local"})
 
-	cases := []struct {
-		name   string
-		origin string
-		key    string
-		want   int
+	// The tenant's origin works with a key and on the public /healthz probe
+	// without one — the latter is why CORS must be DB-driven, not key-driven.
+	for _, tc := range []struct {
+		path string
+		key  string
 	}{
-		{"tenant-listed-origin", "http://app-a.local", tenant.Key, http.StatusOK},
-		{"tenant-other-origin", "http://app-b.local", tenant.Key, http.StatusForbidden},
-		{"global-fallback", "http://global.local", tenant.Key, http.StatusForbidden},
-	}
-	// Global list still applies as a fallback for every tenant.
-	a.corsOrigins = []string{"http://global.local"}
-	cases[2].want = http.StatusOK
-
-	for _, tc := range cases {
-		req := httptest.NewRequest(http.MethodGet, "/api/tenant", nil)
+		{"/api/tenant", tenant.Key},
+		{"/healthz", ""},
+	} {
+		req := httptest.NewRequest(http.MethodGet, tc.path, nil)
 		req.Host = "localhost:8091"
-		req.Header.Set("Origin", tc.origin)
+		req.Header.Set("Origin", "http://app-a.local")
 		if tc.key != "" {
 			req.Header.Set("X-API-Key", tc.key)
 		}
 		w := httptest.NewRecorder()
 		a.routes().ServeHTTP(w, req)
-		if w.Code != tc.want {
-			t.Fatalf("%s: status = %d, want %d", tc.name, w.Code, tc.want)
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s: allowed origin status = %d", tc.path, w.Code)
 		}
 	}
 
-	// A second tenant's allow-list must not leak to the first tenant.
-	a.db.Create(&Tenant{Name: "B", Key: "tenant-key-B", Enabled: true, AllowedOrigins: []string{"http://app-b.local"}})
+	// An unlisted origin is rejected even with a valid key.
 	req := httptest.NewRequest(http.MethodGet, "/api/tenant", nil)
 	req.Host = "localhost:8091"
-	req.Header.Set("Origin", "http://app-b.local")
+	req.Header.Set("Origin", "http://evil.local")
 	req.Header.Set("X-API-Key", tenant.Key)
 	w := httptest.NewRecorder()
 	a.routes().ServeHTTP(w, req)
 	if w.Code != http.StatusForbidden {
-		t.Fatalf("leaked tenant origin status = %d, want 403", w.Code)
+		t.Fatalf("unlisted origin status = %d, want 403", w.Code)
 	}
 
-	// Tenant-level "*" permits any origin (key still required — verified by
-	// the keyless case at the end).
+	// Another ACTIVE tenant's origin is allowed automatically — configuring it
+	// once on that tenant is all the operator has to do.
+	other := Tenant{Name: "B", Key: "tenant-key-B", Enabled: true, AllowedOrigins: []string{"http://app-b.local"}}
+	if err := a.db.Create(&other).Error; err != nil {
+		t.Fatal(err)
+	}
+	req = httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	req.Host = "localhost:8091"
+	req.Header.Set("Origin", "http://app-b.local")
+	w = httptest.NewRecorder()
+	a.routes().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("second active tenant origin status = %d", w.Code)
+	}
+
+	// Disabling that tenant drops its origins with no restart or second edit.
+	if err := a.db.Model(&other).UpdateColumn("enabled", false).Error; err != nil {
+		t.Fatal(err)
+	}
+	req = httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	req.Host = "localhost:8091"
+	req.Header.Set("Origin", "http://app-b.local")
+	w = httptest.NewRecorder()
+	a.routes().ServeHTTP(w, req)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("disabled tenant origin status = %d, want 403", w.Code)
+	}
+
+	// Tenant-level "*" permits any origin (key still gates protected routes).
 	setTenantOrigins(t, a, tenant, []string{"*"})
 	req = httptest.NewRequest(http.MethodGet, "/api/tenant", nil)
 	req.Host = "localhost:8091"
@@ -645,11 +663,31 @@ func TestPerTenantCORS(t *testing.T) {
 	}
 }
 
+// TestKeylessHealthFromTenantOrigin is the dev-server regression: the tenant SPA
+// on :8080 probes the gateway on :8091 of the same host. Different ports make it
+// cross-origin, and the probe is public (no key), so only the tenant's DB row
+// can authorize it.
+func TestKeylessHealthFromTenantOrigin(t *testing.T) {
+	a, tenant := testApp(t, nil)
+	setTenantOrigins(t, a, tenant, []string{"http://100.120.160.53:8080"})
+
+	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	req.Host = "100.120.160.53:8091"
+	req.Header.Set("Origin", "http://100.120.160.53:8080")
+	w := httptest.NewRecorder()
+	a.routes().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("health probe status = %d, want 200: %s", w.Code, w.Body.String())
+	}
+	if got := w.Header().Get("Access-Control-Allow-Origin"); got != "http://100.120.160.53:8080" {
+		t.Fatalf("allow-origin = %q", got)
+	}
+}
+
 // TestAdminTenantCORS verifies the GET/PUT per-tenant origin endpoints exposed
 // to the vendor console.
 func TestAdminTenantCORS(t *testing.T) {
 	a, tenant := testApp(t, nil)
-	a.corsOrigins = []string{"http://global.local"}
 
 	// Not authenticated without the admin key.
 	req := httptest.NewRequest(http.MethodPut, "/api/admin/tenants/"+itoa(tenant.ID)+"/cors-origins", nil)
@@ -676,7 +714,8 @@ func TestAdminTenantCORS(t *testing.T) {
 	if len(put.Origins) != 2 || put.Origins[0] != "http://app-a.local" || put.Origins[1] != "http://app-b.local" {
 		t.Fatalf("stored origins = %v", put.Origins)
 	}
-	if len(put.Effective) != 3 || put.Effective[2] != "http://global.local" {
+	// The effective list is derived from the tenants table, not global config.
+	if len(put.Effective) != 2 || put.Effective[0] != "http://app-a.local" || put.Effective[1] != "http://app-b.local" {
 		t.Fatalf("effective_origin = %v", put.Effective)
 	}
 
@@ -704,6 +743,29 @@ func TestAdminTenantCORS(t *testing.T) {
 	a.routes().ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
 		t.Fatalf("saved origin call status = %d", w.Code)
+	}
+
+	// The same origin also permits a keyless public health probe.
+	req = httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	req.Host = "localhost:8091"
+	req.Header.Set("Origin", "http://app-b.local")
+	w = httptest.NewRecorder()
+	a.routes().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("keyless health probe status = %d", w.Code)
+	}
+
+	// Disabling the tenant drops its origins from the effective list at once.
+	if err := a.db.Model(tenant).UpdateColumn("enabled", false).Error; err != nil {
+		t.Fatal(err)
+	}
+	req = httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	req.Host = "localhost:8091"
+	req.Header.Set("Origin", "http://app-b.local")
+	w = httptest.NewRecorder()
+	a.routes().ServeHTTP(w, req)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("disabled tenant health probe status = %d, want 403", w.Code)
 	}
 }
 

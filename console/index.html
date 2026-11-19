@@ -30,7 +30,7 @@
         <button id="tabTenants" class="active" onclick="showTab('tenants')">Tenants</button>
         <button id="tabSubs" onclick="showTab('subs')">Subscription classes</button>
         <button id="tabInvoices" onclick="showTab('invoices')">Invoices</button>
-        <button id="tabCORS" onclick="showTab('cors')">CORS</button>
+        <button id="tabCORS" onclick="showTab('cors')">Browser origins</button>
       </nav>
 
       <section id="viewTenants">
@@ -100,11 +100,8 @@
       <section id="viewCORS" style="display:none">
         <div class="card">
           <h2>Allowed browser origins</h2>
-          <p class="muted">Browser origins listed here may call the gateway cross-origin. Server-to-server calls are always allowed.</p>
-          <div style="margin:12px 0">
-            <textarea id="corsOrigins" rows="4" placeholder="https://example.com&#10;http://localhost:3000"></textarea>
-          </div>
-          <button class="act" onclick="saveCORS()">Save origins</button>
+          <p class="muted">Derived from the tenants table: every origin configured on an <strong>active</strong> tenant is allowed. Edit these on each tenant's row under the Tenants tab — there is nothing to save here. Server-to-server calls (no Origin header) are always allowed.</p>
+          <ul id="activeOrigins" style="margin:12px 0;padding-left:20px"></ul>
         </div>
       </section>
     </main>

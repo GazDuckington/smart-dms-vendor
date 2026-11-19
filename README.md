@@ -48,23 +48,27 @@ make up                 # Postgres → migrate → gateway + ollama + anydoc
 - `config.yaml` (live-mounted read-only into the container and the Ollama
   container): model catalog, provider keys, vendor prompt templates, per-model
   token pricing. Edit + `make model-sync` or restart to apply — no rebuild.
-- `.env`: `GATEWAY_ADMIN_KEY`, `GATEWAY_CORS_ORIGINS` (comma-separated global
-  browser-origin allow-list; `*` = any origin — keys still gate every request),
-  `OLLAMA_*`, `POSTGRES_*`, `ANYDOC_PORT`.
+- `.env`: `GATEWAY_ADMIN_KEY`, `OLLAMA_*`, `POSTGRES_*`, `ANYDOC_PORT`.
+  Browser CORS has **no global env setting** — see below.
 
 ## Multi-tenant / CORS model
 
 - **Server-to-server (usual path):** each tenant DMS backend calls
   `https://<gateway>:8091/v1/*` with **its own** `X-API-Key`. No `Origin`
   header → always allowed, CORS irrelevant.
-- **Per-tenant browser origins:** `GET/PUT
-  /api/admin/tenants/{id}/cors-origins` sets which browser origins may call the
-  gateway while presenting that tenant's key. The effective list = tenant list
-  ∪ global `GATEWAY_CORS_ORIGINS`. `"*"` in either = any origin. Same-origin
-  (the console) always allowed. Enforcement is key-aware: a request's origin is
-  checked only against the list of the tenant owning the presented key; a
-  browser preflight (`OPTIONS`, no key) is answered generically and the actual
-  request does the check.
+- **Single source of truth:** set each tenant's browser origins once via
+  `GET/PUT /api/admin/tenants/{id}/cors-origins` (or the tenant edit form in the
+  console). The gateway's effective allow-list is the union of `allowed_origins`
+  of all **enabled** tenants, read from the DB on every request. There is no
+  second global list to edit; disabling a tenant drops its origins immediately
+  and adding an origin to an active tenant allows it without a restart.
+- **Keyless public probes work too:** because the check is DB-driven rather than
+  key-driven, a browser on an active tenant's origin can call public endpoints
+  such as `/healthz`. API keys still gate every protected endpoint — CORS never
+  grants access by itself, and responses never set credentials.
+- **Same-origin** (the embedded console) is always allowed. `"*"` in any active
+  tenant's list allows any browser origin. `OPTIONS` preflights are answered
+  generically; the actual request is where the origin check runs.
 - **Admin API:** everything under `/api/admin/*` requires `GATEWAY_ADMIN_KEY`.
 
 ## Notes

@@ -1,5 +1,5 @@
--- Per-tenant CORS allow-list: browser origins (domains or IP:port) that may
--- call the gateway while presenting THIS tenant's API key. Stored as a JSON
--- array of strings (GORM []string <-> text). Empty/[] = only the global
--- allow-list (GATEWAY_CORS_ORIGINS) and same-origin requests apply.
+-- Per-tenant CORS allow-list: browser origins (domains or IP:port) allowed for
+-- this tenant, stored as a JSON array of strings (GORM []string <-> text).
+-- At runtime the gateway merges these lists across all ENABLED tenants into
+-- its effective browser allow-list; API keys still gate every endpoint.
 ALTER TABLE tenants ADD COLUMN allowed_origins TEXT NOT NULL DEFAULT '[]';

@@ -30,9 +30,10 @@ func (Subscription) TableName() string { return "subscriptions" }
 // presents on every AI call. Balance is in micro-US dollars (1e6 = $1.00) so
 // all arithmetic stays in integers. SubscriptionID points at the class that
 // dictates the tenant's monthly token allotment (nil = no class / unlimited).
-// AllowedOrigins is the tenant's own CORS allow-list: browser origins (domains
-// or IP:port) that may call the gateway while presenting THIS tenant's key.
-// The global allow-list (GATEWAY_CORS_ORIGINS) still applies as a fallback.
+// AllowedOrigins is the tenant's browser origin allow-list (domains or
+// IP:port). For an ENABLED tenant these origins are merged into the gateway's
+// effective CORS allow-list automatically, so no separate global config is
+// needed. API keys still gate every endpoint; CORS controls browsers only.
 type Tenant struct {
 	ID             uint          `gorm:"primaryKey" json:"id"`
 	Name           string        `gorm:"not null" json:"name"`

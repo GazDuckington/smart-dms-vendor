@@ -66,19 +66,24 @@
       $("view"+(n==="tenants"?"Tenants":n==="subs"?"Subs":n==="invoices"?"Invoices":"CORS")).style.display = n===name?"block":"none";
     });
     if(name==="invoices") loadInvoices();
-    if(name==="cors") loadCORS();
+    if(name==="cors") loadActiveOrigins();
   };
 
-  async function loadCORS(){
-    const d = await api("/api/admin/cors-origins");
-    $("corsOrigins").value = (d.origins||[]).join("\n");
+  // Read-only view of the effective CORS allow-list. The tenants table is the
+  // source of truth: only enabled tenants contribute origins.
+  async function loadActiveOrigins(){
+    const d = await api("/api/admin/tenants");
+    const seen = new Set(), out = [];
+    (d.data||[]).forEach(t=>{
+      if(!t.enabled) return;
+      (t.allowed_origins||[]).forEach(o=>{
+        if(o && !seen.has(o)){ seen.add(o); out.push(o); }
+      });
+    });
+    $("activeOrigins").innerHTML = out.length
+      ? out.map(o=>"<li>"+escapeHtml(o)+"</li>").join("")
+      : '<li class="muted">No browser origins configured on active tenants.</li>';
   }
-  window.saveCORS = async function(){
-    const raw = $("corsOrigins").value.trim();
-    const origins = raw?raw.split("\n").map(s=>s.trim()).filter(Boolean):[];
-    await api("/api/admin/cors-origins","PUT",{origins});
-    alert("CORS origins saved.");
-  };
 
   async function loadSubs(){
     const d = await api("/api/admin/subscriptions");

@@ -44,9 +44,7 @@ type app struct {
 	// closes a host-header-injection bypass of per-tenant origin lists. Empty
 	// means "fall back to r.Host" (dev/test default).
 	trustedHost string
-	corsMu      sync.RWMutex // guards corsOrigins
-	corsOrigins []string     // mutable; managed via admin API
-	mu          sync.Mutex   // serializes balance mutations
+	mu          sync.Mutex // serializes balance mutations
 	webhooks    *WebhookService
 }
 
@@ -70,15 +68,15 @@ func (a *app) tenantFor(r *http.Request) (*Tenant, error) {
 	return &t, nil
 }
 
-// cors wraps every route: only browsers from allowed origins may call the
-// gateway. Server-to-server calls (the DMS backend) have no Origin header and
+// cors wraps every route: it reflects any browser Origin (a "loose" CORS
+// header policy) and lets the tenants table decide which requests are actually
+// served. Server-to-server calls (the DMS backend) have no Origin header and
 // pass through untouched. Same-origin requests (the gateway's own admin console
 // served from this same host:port) are always allowed.
 //
-// A browser preflight (OPTIONS) never carries the X-API-Key header, so the
-// per-tenant allow-list cannot be resolved until the actual request. Preflights
-// are therefore answered generically (reflecting the origin) and the actual
-// request behind them is what originAllowed enforces.
+// A browser preflight (OPTIONS) never carries the X-API-Key header, so origin
+// enforcement happens on the actual request behind it. Preflights are answered
+// generically; the GET/POST that follows is what originAllowed checks.
 func (a *app) cors(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origin := r.Header.Get("Origin")
@@ -111,23 +109,34 @@ func listAllows(list []string, origin string) bool {
 	return false
 }
 
-// originAllowed reports whether a browser Origin may call the gateway. A
-// request carrying a valid tenant key is checked against that tenant's own
-// allow-list first; the global allow-list (GATEWAY_CORS_ORIGINS) still applies
-// as a fallback for the tenant and for requests sent with the admin key.
-// Same-origin requests (the embedded admin console) are always allowed.
+// activeTenantOrigins returns the union of browser origins configured on all
+// ENABLED tenants. The tenants table is the single source of truth for CORS:
+// adding an origin to a tenant (and keeping the tenant active) automatically
+// allows it — there is no second global allow-list to keep in sync. Disabled
+// tenants' origins are excluded immediately, with no cache to invalidate.
 //
-// "*" in either list = any browser origin. Keys still gate access: the caller
-// must present a valid X-API-Key on the actual request, and CORS responses
-// never set credentials, so a third-party page cannot reuse cookies/sessions.
-func (a *app) originAllowed(r *http.Request, origin string) bool {
-	if t, err := a.tenantFor(r); err == nil && listAllows(t.AllowedOrigins, origin) {
-		return true
+// The list is read per request instead of cached: tenant updates take effect
+// at once and the table is tiny. On a DB error the caller fails closed.
+func (a *app) activeTenantOrigins() []string {
+	var tenants []Tenant
+	if err := a.db.Where("enabled = ?", true).Find(&tenants).Error; err != nil {
+		log.Printf("cors: load active tenant origins: %v", err)
+		return nil
 	}
-	a.corsMu.RLock()
-	globalOK := listAllows(a.corsOrigins, origin)
-	a.corsMu.RUnlock()
-	if globalOK {
+	lists := make([][]string, 0, len(tenants))
+	for _, t := range tenants {
+		lists = append(lists, t.AllowedOrigins)
+	}
+	return mergeUnique(lists...)
+}
+
+// originAllowed reports whether a browser Origin may call the gateway. An
+// origin is allowed when it belongs to any active tenant (keyless public
+// probes such as /healthz are covered too) or when it is the gateway's own
+// origin (embedded console). API keys still gate every endpoint: CORS never
+// grants access by itself and responses never set credentials.
+func (a *app) originAllowed(r *http.Request, origin string) bool {
+	if listAllows(a.activeTenantOrigins(), origin) {
 		return true
 	}
 	u, err := url.Parse(origin)
@@ -1206,16 +1215,6 @@ func (a *app) providerFor(id string) (provider, bool) {
 	return nil, false
 }
 
-// handleGetCORS returns the current allowed browser origins.
-func (a *app) handleGetCORS(w http.ResponseWriter, r *http.Request) {
-	if !a.requireAdmin(w, r) {
-		return
-	}
-	a.corsMu.RLock()
-	defer a.corsMu.RUnlock()
-	writeJSON(w, http.StatusOK, map[string]any{"origins": a.corsOrigins})
-}
-
 // handleTenantModelUsage returns per-model usage breakdown for a tenant in the
 // current month.
 func (a *app) handleTenantModelUsage(w http.ResponseWriter, r *http.Request) {
@@ -1257,24 +1256,6 @@ func (a *app) handleTenantModelUsage(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"data": data})
 }
 
-// handlePutCORS replaces the allowed browser origins list. Pass {"origins": [...]}.
-func (a *app) handlePutCORS(w http.ResponseWriter, r *http.Request) {
-	if !a.requireAdmin(w, r) {
-		return
-	}
-	var in struct {
-		Origins []string `json:"origins"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid body")
-		return
-	}
-	a.corsMu.Lock()
-	a.corsOrigins = in.Origins
-	a.corsMu.Unlock()
-	writeJSON(w, http.StatusOK, map[string]any{"origins": in.Origins})
-}
-
 // tenantByPath loads a tenant by the {id} path value, writing a 400/404 error
 // response and returning false if the tenant cannot be resolved.
 func (a *app) tenantByPath(w http.ResponseWriter, r *http.Request) (Tenant, bool) {
@@ -1302,17 +1283,15 @@ func (a *app) handleGetTenantCORS(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"origins":          t.AllowedOrigins,
-		"effective_origin": a.effectiveOriginFor(t),
+		"effective_origin": a.effectiveOriginFor(),
 	})
 }
 
-// effectiveOriginFor returns the runtime effective allow-list for a tenant:
-// the tenant's list plus the global list (the merged baseline every tenant
-// inherits). Same-origin requests are always allowed and are not listed.
-func (a *app) effectiveOriginFor(t Tenant) []string {
-	a.corsMu.RLock()
-	defer a.corsMu.RUnlock()
-	return mergeUnique(t.AllowedOrigins, a.corsOrigins)
+// effectiveOriginFor reports the browser origins currently allowed by the
+// gateway: the union of allow-lists of all enabled tenants. Same-origin
+// requests are always allowed and are not listed.
+func (a *app) effectiveOriginFor() []string {
+	return a.activeTenantOrigins()
 }
 
 func mergeUnique(lists ...[]string) []string {
@@ -1329,8 +1308,9 @@ func mergeUnique(lists ...[]string) []string {
 	return out
 }
 
-// handlePutTenantCORS replaces a tenant's per-tenant browser origin allow-list.
-// Pass {"origins": [...]}. An empty list restores the global default.
+// handlePutTenantCORS replaces a tenant's browser origin allow-list. Pass
+// {"origins": [...]}. An empty list contributes no origins; any other enabled
+// tenants still do. Changes take effect on the next request with no restart.
 func (a *app) handlePutTenantCORS(w http.ResponseWriter, r *http.Request) {
 	if !a.requireAdmin(w, r) {
 		return
@@ -1354,7 +1334,7 @@ func (a *app) handlePutTenantCORS(w http.ResponseWriter, r *http.Request) {
 	a.db.First(&t, t.ID)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"origins":          t.AllowedOrigins,
-		"effective_origin": a.effectiveOriginFor(t),
+		"effective_origin": a.effectiveOriginFor(),
 	})
 }
 
@@ -1476,8 +1456,6 @@ func (a *app) routes() http.Handler {
 	mux.HandleFunc("GET /api/admin/tenants/{id}/cors-origins", a.handleGetTenantCORS)
 	mux.HandleFunc("PUT /api/admin/tenants/{id}/cors-origins", a.handlePutTenantCORS)
 	mux.HandleFunc("DELETE /api/admin/webhooks/{id}", a.handleDeleteWebhook)
-	mux.HandleFunc("GET /api/admin/cors-origins", a.handleGetCORS)
-	mux.HandleFunc("PUT /api/admin/cors-origins", a.handlePutCORS)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})

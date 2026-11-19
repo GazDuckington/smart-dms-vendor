@@ -58,7 +58,6 @@ func main() {
 		cfg:         cfg,
 		adminKey:    adminKey,
 		trustedHost: strings.TrimSpace(getenv("GATEWAY_TRUSTED_HOST", "")),
-		corsOrigins: splitCSV(getenv("GATEWAY_CORS_ORIGINS", "")),
 		webhooks:    NewWebhookService(db),
 	}
 	port := getenv("PORT", "8091")
@@ -76,17 +75,6 @@ func openDB(dsn string) gorm.Dialector {
 		return postgres.Open(dsn)
 	}
 	return sqlite.Open(dsn)
-}
-
-// splitCSV splits a comma-separated list, trimming whitespace and empties.
-func splitCSV(s string) []string {
-	var out []string
-	for _, part := range strings.Split(s, ",") {
-		if v := strings.TrimSpace(part); v != "" {
-			out = append(out, v)
-		}
-	}
-	return out
 }
 
 // seed provisions a default subscription class + tenant so a fresh deployment

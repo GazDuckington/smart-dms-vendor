@@ -28,11 +28,10 @@ services:
       - GATEWAY_CONFIG_PATH=/app/gateway-config.yaml
       - GATEWAY_ADMIN_KEY=${GATEWAY_ADMIN_KEY:?set GATEWAY_ADMIN_KEY in .env}
       - GATEWAY_DEFAULT_TENANT_BALANCE_MICRO=${GATEWAY_DEFAULT_TENANT_BALANCE_MICRO:-10000000}
-      # Comma-separated browser origins allowed to call the gateway. Empty =
-      # server-to-server only (browser requests without a matching origin are
-      # rejected; the DMS backend sends no Origin, so it always passes). A "*"
-      # entry allows any browser origin — access is still gated by API key.
-      - GATEWAY_CORS_ORIGINS=${GATEWAY_CORS_ORIGINS:-}
+      # Browser CORS is derived from the tenants table: every ENABLED tenant's
+      # allowed_origins is merged at runtime (manage it in the console at
+      # /api/admin/tenants/{id}/cors-origins). There is no separate global
+      # origin list to keep in sync. Server-to-server calls send no Origin.
       # Ollama runs in this same project; reach it by service name on the
       # internal network (override to point at remote compute if needed).
       - OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-http://ollama:11434}
