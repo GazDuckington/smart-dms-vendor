@@ -108,14 +108,12 @@ services:
       # Keep the chat model resident between messages. The default 5m
       # keep-alive means every pause re-runs a cold load on CPU.
       - OLLAMA_KEEP_ALIVE=1h
-      # Serve multiple parallel requests per loaded model and keep up to
-      # 3 models loaded concurrently. This matters once ingestion batches
-      # embeddings and chat/summarize traffic overlaps — without these, Ollama
-      # serializes every request on CPU. On CPU-only hosts keep NUM_PARALLEL
-      # modest (each parallel request holds its own KV cache); raise it on GPU
-      # boxes. OLLAMA_MAX_LOADED_MODELS bounds resident model memory.
-      - OLLAMA_NUM_PARALLEL=${OLLAMA_NUM_PARALLEL:-2}
-      - OLLAMA_MAX_LOADED_MODELS=${OLLAMA_MAX_LOADED_MODELS:-2}
+      # Keep ONE model resident on CPU-only hosts. A 7B + 3B chat model plus
+      # the embedding model exceed an 8 GB container limit and Ollama starts
+      # swapping; that surfaced as 8-minute "context deadline exceeded" chat
+      # failures. GPU hosts can raise both values in .env.
+      - OLLAMA_NUM_PARALLEL=${OLLAMA_NUM_PARALLEL:-1}
+      - OLLAMA_MAX_LOADED_MODELS=${OLLAMA_MAX_LOADED_MODELS:-1}
     healthcheck:
       test: ["CMD-SHELL", "ollama list | grep -q ."]
       interval: 10s
