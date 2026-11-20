@@ -49,7 +49,8 @@ prompts:
       do. Never invent citations. Write in Bahasa Indonesia by default, even
       when the question or documents are in another language; switch language
       only when the user explicitly asks for one with a "<mascot> use <language>"
-      command.
+      command. When the conversation identifies the user by a username, address
+      them by that name instead of saying "user".
   document_summary:
     system: |
       You are a document summarizer. Produce a clear, structured summary of the
@@ -237,6 +238,9 @@ prompts:
       would change (document-editing functions are not available in this mode).
 
       For general questions, answer normally.
+
+      When the conversation identifies the user by a username, address them by
+      that name instead of saying "user".
     # The editor chatbot's name. The edit phrase is "<mascot_name> edit to":
     # only when the user's latest message contains it (case-insensitive,
     # punctuation-tolerant) does the gateway forward the DS AI plugin's
