@@ -5,7 +5,8 @@
   "type": "module",
   "description": "Converts office documents (PDF, DOCX, PPTX, XLSX, ODF, RTF, EPUB, CSV) to clean Markdown for the Smart DMS ingestion pipeline.",
   "scripts": {
-    "start": "node server.mjs"
+    "start": "node server.mjs",
+    "test": "node --test pages.test.mjs"
   },
   "dependencies": {
     "@firecrawl/anydoc": "0.1.6"

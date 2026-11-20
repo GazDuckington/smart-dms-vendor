@@ -85,6 +85,7 @@ model-sync:
 
 test:
 	go test ./... -count=1
+	cd anydoc-sidecar && npm test
 
 # Native run (hot iteration); config + the gateway's own Postgres live locally.
 # Requires the gateway Postgres to be up (`make up` or `make up-db`).

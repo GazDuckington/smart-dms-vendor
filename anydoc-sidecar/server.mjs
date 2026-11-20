@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { promisify } from 'node:util'
 import { toMarkdownBytes, formatFromBytes, formatFromExtension } from '@firecrawl/anydoc'
+import { isPdf, withPageMarkers } from './pages.mjs'
 
 const execFileAsync = promisify(execFile)
 const PORT = Number(process.env.PORT || 8082)
@@ -53,6 +54,41 @@ function collect(req) {
     req.on('end', () => resolve(Buffer.concat(chunks)))
     req.on('error', reject)
   })
+}
+
+// PDFs: anydoc flattens all pages into one markdown string and drops page
+// boundaries. Poppler's pdftotext preserves real breaks as form feeds, which
+// we rewrite into the DMS marker format. Text extraction is enough for RAG and
+// keeps every page findable; we fall back to anydoc if poppler is unavailable.
+async function pdfMarkedMarkdown(buf) {
+  const dir = await mkdtemp(join(tmpdir(), 'pdf-'))
+  const inPath = join(dir, 'input.pdf')
+  await writeFile(inPath, buf)
+  try {
+    const { stdout } = await execFileAsync(
+      'pdftotext', ['-layout', '-enc', 'UTF-8', inPath, '-'],
+      { maxBuffer: MAX_BYTES * 2 },
+    )
+    return withPageMarkers(stdout)
+  } finally {
+    unlink(inPath).catch(() => {})
+    rmdir(dir).catch(() => {})
+  }
+}
+
+// Single conversion entry point. `wantPageMarkers` is true for markdown output
+// (the DMS ingestion path); other targets keep the original anydoc quality.
+async function toMarkdown(buf, filename, wantPageMarkers = true) {
+  const format = formatFromBytes(buf) || formatFromExtension(filename)
+  if (wantPageMarkers && isPdf(format, filename)) {
+    try {
+      const marked = await pdfMarkedMarkdown(buf)
+      if (marked.trim()) return marked
+    } catch (e) {
+      console.error('pdftotext failed, falling back to anydoc:', String(e.message || e))
+    }
+  }
+  return toMarkdownBytes(buf, format)
 }
 
 // Convert markdown bytes to target format via pandoc. For PDF we render to
@@ -117,8 +153,7 @@ const server = http.createServer(async (req, res) => {
       if (isPlainText) {
         return send(res, 200, buf, 'text/markdown')
       }
-      const format = formatFromBytes(buf) || formatFromExtension(filename)
-      const markdown = await toMarkdownBytes(buf, format)
+      const markdown = await toMarkdown(buf, filename)
       return send(res, 200, markdown, 'text/markdown')
     } catch (e) {
       const code = ((e && e.code) || 'ConvertError').toString()
@@ -159,8 +194,8 @@ const server = http.createServer(async (req, res) => {
       markdown = buf
     } else {
       try {
-        const format = formatFromBytes(buf) || formatFromExtension(filename)
-        markdown = await toMarkdownBytes(buf, format)
+        const wantMarkers = target === 'md' || target === 'markdown'
+        markdown = await toMarkdown(buf, filename, wantMarkers)
       } catch (e) {
         const code = ((e && e.code) || 'ConvertError').toString()
         const lower = code.toLowerCase()
