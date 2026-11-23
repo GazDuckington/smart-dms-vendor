@@ -148,6 +148,9 @@ services:
       # stays text-only. Reuse the gateway's Ollama runtime for vision.
       - OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-http://ollama:11434}
       - VISION_MODEL=${VISION_MODEL:-qwen2.5vl:3b}
+      # A cold CPU model load can take well over the old 20s default; without
+      # this the first diagram-only gets OCR and no visual description.
+      - VISION_TIMEOUT_MS=${VISION_TIMEOUT_MS:-90000}
     depends_on:
       ollama:
         condition: service_started
