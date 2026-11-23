@@ -1403,6 +1403,11 @@ func (a *app) handleConvert(w http.ResponseWriter, r *http.Request) {
 	if fn := r.Header.Get("X-Filename"); fn != "" {
 		proxyReq.Header.Set("X-Filename", fn)
 	}
+	// Diagram analysis is opt-in from the DMS upload/re-index path. Keep the
+	// header opaque here so the sidecar owns the figure extraction policy.
+	if analyze := r.Header.Get("X-Analyze-Diagrams"); analyze != "" {
+		proxyReq.Header.Set("X-Analyze-Diagrams", analyze)
+	}
 	proxyReq.ContentLength = r.ContentLength
 
 	resp, err := http.DefaultClient.Do(proxyReq)

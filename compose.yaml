@@ -143,6 +143,14 @@ services:
     container_name: smart-dms-vendor-anydoc
     ports:
       - "0.0.0.0:${ANYDOC_PORT:-8082}:8082"
+    environment:
+      # Figure captions are produced in-sidecar so the gateway conversion API
+      # stays text-only. Reuse the gateway's Ollama runtime for vision.
+      - OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-http://ollama:11434}
+      - VISION_MODEL=${VISION_MODEL:-qwen2.5vl:3b}
+    depends_on:
+      ollama:
+        condition: service_started
     healthcheck:
       test: ["CMD", "node", "-e",
         "fetch('http://localhost:8082/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
@@ -152,7 +160,7 @@ services:
     deploy:
       resources:
         limits:
-          memory: 512M
+          memory: 1G
     restart: unless-stopped
 
 volumes:

@@ -34,6 +34,13 @@ models:
     kind: embed
     provider: ollama
     price_per_1m_input_micro: 0
+  # Local vision model used by the anydoc sidecar to caption diagrams during
+  # ingestion. Kind "vision" keeps it out of the DMS chat-model picker.
+  - id: qwen2.5vl:3b
+    kind: vision
+    provider: ollama
+    price_per_1m_input_micro: 0
+    price_per_1m_output_micro: 0
   # Example cloud model (uncomment + set OPENAI_API_KEY to enable):
   # - id: gpt-4o-mini
   #   kind: chat
@@ -51,6 +58,9 @@ prompts:
       only when the user explicitly asks for one with a "<mascot> use <language>"
       command. When the conversation identifies the user by a username, address
       them by that name instead of saying "user".
+      Passages labelled kind="figure" describe diagrams, charts or scanned text
+      extracted from images. Use them when the question concerns a diagram and
+      cite the figure's page; prefer the exact labels and values they contain.
   document_summary:
     system: |
       You are a document summarizer. Produce a clear, structured summary of the
@@ -238,6 +248,10 @@ prompts:
       would change (document-editing functions are not available in this mode).
 
       For general questions, answer normally.
+
+      Retrieved passages labelled kind="figure" describe diagrams or charts in
+      the indexed documents. Use them when the user asks about a diagram and
+      mention the page when you do.
 
       When the conversation identifies the user by a username, address them by
       that name instead of saying "user".

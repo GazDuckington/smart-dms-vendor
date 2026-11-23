@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import { promisify } from 'node:util'
 import { toMarkdownBytes, formatFromBytes, formatFromExtension } from '@firecrawl/anydoc'
 import { isPdf, withPageMarkers } from './pages.mjs'
+import { analyzeFigures as analyzeDocumentFigures } from './figures.mjs'
 
 const execFileAsync = promisify(execFile)
 const PORT = Number(process.env.PORT || 8082)
@@ -76,19 +77,43 @@ async function pdfMarkedMarkdown(buf) {
   }
 }
 
-// Single conversion entry point. `wantPageMarkers` is true for markdown output
-// (the DMS ingestion path); other targets keep the original anydoc quality.
-async function toMarkdown(buf, filename, wantPageMarkers = true) {
+// Diagram analysis is opt-in per request: the DMS upload toggle sets the
+// header, and re-indexing sets it too. Ordinary format conversions stay fast.
+function wantsDiagrams(req, url) {
+  const value = String(req.headers['x-analyze-diagrams'] || url.searchParams.get('analyze_diagrams') || '')
+  return ['1', 'true', 'yes', 'on'].includes(value.toLowerCase())
+}
+
+// Convert text + optional figure descriptions into one Markdown document. The
+// figure blocks carry page markers, so the DMS can embed them as distinct,
+// citable chunks without changing the gateway conversion API.
+async function toMarkdown(buf, filename, wantPageMarkers = true, analyzeDiagrams = false) {
   const format = formatFromBytes(buf) || formatFromExtension(filename)
+  let markdown
   if (wantPageMarkers && isPdf(format, filename)) {
     try {
       const marked = await pdfMarkedMarkdown(buf)
-      if (marked.trim()) return marked
+      if (marked.trim()) markdown = marked
     } catch (e) {
       console.error('pdftotext failed, falling back to anydoc:', String(e.message || e))
     }
   }
-  return toMarkdownBytes(buf, format)
+  if (!markdown) markdown = await toMarkdownBytes(buf, format)
+
+  if (wantPageMarkers && analyzeDiagrams) {
+    try {
+      const augmented = await analyzeDocumentFigures(buf, filename, markdown)
+      if (augmented !== markdown) {
+        console.log(`[figures] added diagram context for ${filename || 'upload'}`)
+      }
+      return augmented
+    } catch (e) {
+      // Diagram analysis is an enhancement: never fail a conversion because a
+      // vision model or OCR binary is unavailable.
+      console.error('[figures] analysis failed:', String(e?.message || e))
+    }
+  }
+  return markdown
 }
 
 // Convert markdown bytes to target format via pandoc. For PDF we render to
@@ -153,7 +178,7 @@ const server = http.createServer(async (req, res) => {
       if (isPlainText) {
         return send(res, 200, buf, 'text/markdown')
       }
-      const markdown = await toMarkdown(buf, filename)
+      const markdown = await toMarkdown(buf, filename, true, wantsDiagrams(req, url))
       return send(res, 200, markdown, 'text/markdown')
     } catch (e) {
       const code = ((e && e.code) || 'ConvertError').toString()
@@ -195,7 +220,7 @@ const server = http.createServer(async (req, res) => {
     } else {
       try {
         const wantMarkers = target === 'md' || target === 'markdown'
-        markdown = await toMarkdown(buf, filename, wantMarkers)
+        markdown = await toMarkdown(buf, filename, wantMarkers, wantsDiagrams(req, url))
       } catch (e) {
         const code = ((e && e.code) || 'ConvertError').toString()
         const lower = code.toLowerCase()
