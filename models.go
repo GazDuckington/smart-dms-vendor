@@ -90,3 +90,40 @@ type BillingEvent struct {
 }
 
 func (BillingEvent) TableName() string { return "billing_events" }
+
+// InvoiceLine is one printable row on a manually issued invoice. AmountMicro is
+// stored (not just computed) so a printed invoice stays stable even if the
+// operator later edits a description.
+type InvoiceLine struct {
+	Description     string `json:"description"`
+	Quantity        int64  `json:"quantity"`
+	UnitAmountMicro int64  `json:"unit_amount_micro"`
+	AmountMicro     int64  `json:"amount_micro"`
+}
+
+// Invoice is a vendor-issued bill for a tenant. Metering is automatic; issuing,
+// sending and marking paid are operator actions. Marking an invoice paid uses
+// the same idempotent credit ledger as trusted payment proofs, so the prepaid
+// balance cannot be credited twice for one invoice.
+type Invoice struct {
+	ID             uint          `gorm:"primaryKey" json:"id"`
+	Ref            string        `gorm:"uniqueIndex;not null" json:"ref"`
+	TenantID       uint          `gorm:"index;not null" json:"tenant_id"`
+	TenantName     string        `gorm:"-" json:"tenant_name,omitempty"`
+	Status         string        `gorm:"not null;default:draft" json:"status"` // draft | sent | paid | void
+	Currency       string        `gorm:"not null;default:USD" json:"currency"`
+	AmountMicro    int64         `gorm:"not null" json:"amount_micro"`
+	PeriodStart    string        `json:"period_start,omitempty"` // YYYY-MM-DD
+	PeriodEnd      string        `json:"period_end,omitempty"`   // YYYY-MM-DD
+	DueDate        string        `json:"due_date,omitempty"`     // YYYY-MM-DD
+	Lines          []InvoiceLine `gorm:"type:text;serializer:json" json:"lines"`
+	Note           string        `gorm:"type:text" json:"note,omitempty"`
+	BillingEventID *uint         `json:"billing_event_id,omitempty"`
+	CreatedAt      time.Time     `json:"created_at"`
+	UpdatedAt      time.Time     `json:"updated_at"`
+	SentAt         *time.Time    `json:"sent_at,omitempty"`
+	PaidAt         *time.Time    `json:"paid_at,omitempty"`
+	VoidAt         *time.Time    `json:"void_at,omitempty"`
+}
+
+func (Invoice) TableName() string { return "invoices" }

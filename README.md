@@ -100,6 +100,12 @@ credit operations are safe to retry:
   fallback keys. Tenant proofs and trusted credits use **separate namespaces**
   (`pending:<tenant>:<ref>` vs `credit:<tenant>:<ref>`), so a tenant cannot
   pre-claim the key of a later legitimate payment notification.
+- Manual invoices are vendor-issued records in `invoices`. The console creates
+  drafts, prints a browser-ready invoice, sends or voids it, and `mark-paid`
+  credits the prepaid balance exactly once in the same transaction as the
+  `billing_events` row (`credit:<tenant>:invoice:<ref>`). Tenants can read only
+  their own invoice via `GET /v1/invoice/{ref}`; only the admin key can issue or
+  pay one.
 
   ```bash
   # Admin-key credit (credits immediately; retry-safe)
@@ -122,6 +128,14 @@ credit operations are safe to retry:
     -H "X-API-Key: $GATEWAY_ADMIN_KEY"
   curl -X POST http://localhost:8091/api/admin/billing-events/1/approve \
     -H "X-API-Key: $GATEWAY_ADMIN_KEY"
+
+  # Manual invoice: create a draft, then mark it paid (idempotent credit)
+  curl -X POST http://localhost:8091/api/admin/invoices \
+    -H "X-API-Key: $GATEWAY_ADMIN_KEY" -H 'Content-Type: application/json' \
+    -d '{"ref":"INV-2026-001","tenant_id":1,"amount_micro":1000000}'
+  curl -X POST http://localhost:8091/api/admin/invoices/INV-2026-001/mark-paid \
+    -H "X-API-Key: $GATEWAY_ADMIN_KEY" -H 'Content-Type: application/json' \
+    -d '{"transaction_id":"TX-2026-001"}'
   ```
 
   `/v1/tenant-status` always authenticates with a **tenant** key and can only

@@ -27,7 +27,7 @@ func testApp(t *testing.T, models []ModelConfig) (*app, *Tenant) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.AutoMigrate(&Subscription{}, &Tenant{}, &UsageRecord{}, &BillingEvent{}); err != nil {
+	if err := db.AutoMigrate(&Subscription{}, &Tenant{}, &UsageRecord{}, &BillingEvent{}, &Invoice{}); err != nil {
 		t.Fatal(err)
 	}
 	sub := Subscription{Name: "Test Plan", MonthlyInputTokens: 1000, MonthlyOutputTokens: 500}
@@ -429,6 +429,173 @@ func TestTenantProofCannotPoisonAdminCreditKey(t *testing.T) {
 	}
 	if got := a.tenantBalanceByID(tenant.ID); got != 10_002_000 {
 		t.Fatalf("balance after stale approval = %d, want 10002000", got)
+	}
+}
+
+func TestManualInvoiceLifecycle(t *testing.T) {
+	a, tenant := testApp(t, nil)
+	r := a.routes()
+	create := map[string]any{
+		"ref": "INV-2026-001", "tenant_id": tenant.ID, "amount_micro": 5000,
+		"period_start": "2026-11-01", "period_end": "2026-11-30", "due_date": "2026-12-05",
+	}
+
+	if w := doJSON(t, r, "POST", "/api/admin/invoices", tenant.Key, create); w.Code != http.StatusUnauthorized {
+		t.Fatalf("tenant key create = %d, want 401 (body=%s)", w.Code, w.Body.String())
+	}
+	w := doJSON(t, r, "POST", "/api/admin/invoices", a.adminKey, create)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create invoice = %d, body=%s", w.Code, w.Body.String())
+	}
+	var inv Invoice
+	if err := json.Unmarshal(w.Body.Bytes(), &inv); err != nil {
+		t.Fatal(err)
+	}
+	if inv.Status != invoiceStatusDraft || inv.AmountMicro != 5000 || inv.TenantName != tenant.Name {
+		t.Fatalf("invoice = %+v, want draft/5000/%s", inv, tenant.Name)
+	}
+
+	// A tenant key still works on the list endpoint: the DMS proxy uses it.
+	list := doJSON(t, r, "GET", "/api/admin/invoices", tenant.Key, nil)
+	var listRes struct {
+		Data []Invoice `json:"data"`
+	}
+	if err := json.Unmarshal(list.Body.Bytes(), &listRes); err != nil {
+		t.Fatal(err)
+	}
+	if list.Code != http.StatusOK || len(listRes.Data) != 1 || listRes.Data[0].Ref != inv.Ref {
+		t.Fatalf("tenant list = %d %+v", list.Code, listRes)
+	}
+
+	other := Tenant{Name: "Other", Key: "tenant-key-2", Balance: 100, Enabled: true}
+	if err := a.db.Create(&other).Error; err != nil {
+		t.Fatal(err)
+	}
+	if w := doJSON(t, r, "GET", "/v1/invoice/"+inv.Ref, other.Key, nil); w.Code != http.StatusNotFound {
+		t.Fatalf("cross-tenant invoice detail = %d, want 404", w.Code)
+	}
+
+	voidRef := "INV-VOIDED"
+	if w := doJSON(t, r, "POST", "/api/admin/invoices", a.adminKey, map[string]any{
+		"ref": voidRef, "tenant_id": tenant.ID, "amount_micro": 9000,
+	}); w.Code != http.StatusCreated {
+		t.Fatalf("create void invoice = %d, body=%s", w.Code, w.Body.String())
+	}
+	if w := doJSON(t, r, "POST", "/api/admin/invoices/"+voidRef+"/void", a.adminKey, nil); w.Code != http.StatusOK {
+		t.Fatalf("void draft = %d, body=%s", w.Code, w.Body.String())
+	}
+	if w := doJSON(t, r, "POST", "/api/admin/invoices/"+voidRef+"/mark-paid", a.adminKey, nil); w.Code != http.StatusConflict {
+		t.Fatalf("mark void invoice paid = %d, want 409 (body=%s)", w.Code, w.Body.String())
+	}
+	if got := a.tenantBalanceByID(tenant.ID); got != 10_000_000 {
+		t.Fatalf("balance after void mark-paid = %d, want unchanged", got)
+	}
+
+	sent := doJSON(t, r, "POST", "/api/admin/invoices/"+inv.Ref+"/send", a.adminKey, nil)
+	var sentRes struct {
+		Invoice Invoice `json:"invoice"`
+		Changed bool    `json:"changed"`
+	}
+	if err := json.Unmarshal(sent.Body.Bytes(), &sentRes); err != nil {
+		t.Fatal(err)
+	}
+	if sent.Code != http.StatusOK || !sentRes.Changed || sentRes.Invoice.Status != invoiceStatusSent {
+		t.Fatalf("send = %d %+v", sent.Code, sentRes)
+	}
+
+	paid := doJSON(t, r, "POST", "/api/admin/invoices/"+inv.Ref+"/mark-paid", a.adminKey,
+		map[string]any{"transaction_id": "TX-INV-1"})
+	var paidRes struct {
+		Invoice      Invoice `json:"invoice"`
+		Changed      bool    `json:"changed"`
+		BalanceMicro int64   `json:"balance_micro"`
+	}
+	if err := json.Unmarshal(paid.Body.Bytes(), &paidRes); err != nil {
+		t.Fatal(err)
+	}
+	if paid.Code != http.StatusOK || !paidRes.Changed || paidRes.BalanceMicro != 10_005_000 {
+		t.Fatalf("mark-paid = %d %+v", paid.Code, paidRes)
+	}
+	if paidRes.Invoice.Status != invoiceStatusPaid || paidRes.Invoice.BillingEventID == nil {
+		t.Fatalf("paid invoice = %+v, want linked billing event", paidRes.Invoice)
+	}
+
+	again := doJSON(t, r, "POST", "/api/admin/invoices/"+inv.Ref+"/mark-paid", a.adminKey, nil)
+	var againRes struct {
+		Changed      bool  `json:"changed"`
+		BalanceMicro int64 `json:"balance_micro"`
+	}
+	_ = json.Unmarshal(again.Body.Bytes(), &againRes)
+	if again.Code != http.StatusOK || againRes.Changed || againRes.BalanceMicro != 10_005_000 {
+		t.Fatalf("mark-paid retry = %d %+v, want no-op", again.Code, againRes)
+	}
+	var events []BillingEvent
+	a.db.Find(&events)
+	if len(events) != 1 || events[0].Kind != billingKindInvoice || events[0].Status != billingStatusCredited {
+		t.Fatalf("billing events = %+v, want one credited invoice event", events)
+	}
+	if w := doJSON(t, r, "POST", "/api/admin/invoices/"+inv.Ref+"/void", a.adminKey, nil); w.Code != http.StatusConflict {
+		t.Fatalf("void paid invoice = %d, want 409", w.Code)
+	}
+}
+
+func TestManualInvoiceCannotDoubleCreditApprovedProof(t *testing.T) {
+	a, tenant := testApp(t, nil)
+	r := a.routes()
+	ref := "INV-SHARED-MANUAL"
+	w := doJSON(t, r, "POST", "/api/admin/invoices", a.adminKey, map[string]any{
+		"ref": ref, "tenant_id": tenant.ID, "amount_micro": 7000,
+	})
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create invoice = %d, body=%s", w.Code, w.Body.String())
+	}
+	proof := map[string]any{"status": "paid", "invoice_ref": ref, "amount_micro": 7000}
+	if w := doJSON(t, r, "POST", "/v1/tenant-status", tenant.Key, proof); w.Code != http.StatusOK {
+		t.Fatalf("tenant proof = %d, body=%s", w.Code, w.Body.String())
+	}
+	var ev BillingEvent
+	external := "pending:" + strconv.Itoa(int(tenant.ID)) + ":" + ref
+	if err := a.db.Where("external_ref = ?", external).First(&ev).Error; err != nil {
+		t.Fatal(err)
+	}
+	if w := doJSON(t, r, "POST", "/api/admin/billing-events/"+strconv.Itoa(int(ev.ID))+"/approve", a.adminKey, nil); w.Code != http.StatusOK {
+		t.Fatalf("approve proof = %d, body=%s", w.Code, w.Body.String())
+	}
+	paid := doJSON(t, r, "POST", "/api/admin/invoices/"+ref+"/mark-paid", a.adminKey, nil)
+	if paid.Code != http.StatusConflict {
+		t.Fatalf("mark paid after approved proof = %d, want 409 (body=%s)", paid.Code, paid.Body.String())
+	}
+	if got := a.tenantBalanceByID(tenant.ID); got != 10_007_000 {
+		t.Fatalf("balance = %d, want 10007000", got)
+	}
+}
+
+func TestManualInvoiceLinesValidation(t *testing.T) {
+	a, tenant := testApp(t, nil)
+	r := a.routes()
+	lines := []map[string]any{{"description": "AI usage", "quantity": 2, "unit_amount_micro": 2500}}
+	mismatch := map[string]any{"ref": "INV-LINES-BAD", "tenant_id": tenant.ID, "amount_micro": 6000, "lines": lines}
+	if w := doJSON(t, r, "POST", "/api/admin/invoices", a.adminKey, mismatch); w.Code != http.StatusBadRequest {
+		t.Fatalf("mismatched lines = %d, want 400 (body=%s)", w.Code, w.Body.String())
+	}
+	overflow := map[string]any{"ref": "INV-LINES-OVERFLOW", "tenant_id": tenant.ID, "lines": []map[string]any{
+		{"description": "Overflow", "quantity": int64(1) << 62, "unit_amount_micro": 8},
+	}}
+	if w := doJSON(t, r, "POST", "/api/admin/invoices", a.adminKey, overflow); w.Code != http.StatusBadRequest {
+		t.Fatalf("overflow lines = %d, want 400 (body=%s)", w.Code, w.Body.String())
+	}
+	good := map[string]any{"ref": "INV-LINES-OK", "tenant_id": tenant.ID, "lines": lines}
+	w := doJSON(t, r, "POST", "/api/admin/invoices", a.adminKey, good)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("line total = %d, body=%s", w.Code, w.Body.String())
+	}
+	var inv Invoice
+	_ = json.Unmarshal(w.Body.Bytes(), &inv)
+	if inv.AmountMicro != 5000 || len(inv.Lines) != 1 || inv.Lines[0].AmountMicro != 5000 {
+		t.Fatalf("invoice = %+v, want summed lines", inv)
+	}
+	if w := doJSON(t, r, "POST", "/api/admin/invoices", a.adminKey, good); w.Code != http.StatusConflict {
+		t.Fatalf("duplicate ref = %d, want 409", w.Code)
 	}
 }
 

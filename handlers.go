@@ -306,31 +306,39 @@ func (a *app) releaseSpend(id uint64) {
 // billing_events is the real guard; ON CONFLICT DO NOTHING keeps a retry from
 // aborting a Postgres transaction or looking like a server error.
 const (
-	billingKindTopup = "topup"
-	billingKindProof = "payment_proof"
+	billingKindTopup   = "topup"
+	billingKindProof   = "payment_proof"
+	billingKindInvoice = "invoice"
 
 	billingStatusPending  = "pending"
 	billingStatusCredited = "credited"
+
+	invoiceStatusDraft = "draft"
+	invoiceStatusSent  = "sent"
+	invoiceStatusPaid  = "paid"
+	invoiceStatusVoid  = "void"
 )
 
-// creditEvent records a unique credit and adds its amount to the tenant in one
-// transaction. A repeated external ref is a no-op, so retried top-ups and
-// payment notifications cannot credit twice.
-func (a *app) creditEvent(t *Tenant, externalRef, kind string, amount int64, extra BillingEvent) (bool, error) {
+// Invoice refs become URL path segments and printable document numbers, so keep
+// them short, readable and free of characters that need escaping.
+var invoiceRefRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{2,127}$`)
+
+// creditEventTx inserts a unique credited event and adds its amount to the
+// tenant inside the caller's transaction. A repeated external ref is a no-op,
+// so retried top-ups, payment notifications and invoice payments cannot credit
+// twice. The caller holds a.mu when it opens that transaction.
+func (a *app) creditEventTx(tx *gorm.DB, tenantID uint, externalRef, kind string, amount int64, extra BillingEvent) (BillingEvent, bool, error) {
 	if strings.TrimSpace(externalRef) == "" {
-		return false, errors.New("missing billing idempotency key")
+		return BillingEvent{}, false, errors.New("missing billing idempotency key")
 	}
 	if amount <= 0 {
-		return false, errors.New("amount_micro must be positive")
+		return BillingEvent{}, false, errors.New("amount_micro must be positive")
 	}
-
-	a.mu.Lock()
-	defer a.mu.Unlock()
 
 	now := time.Now().UTC()
 	ev := BillingEvent{
 		ExternalRef:   externalRef,
-		TenantID:      t.ID,
+		TenantID:      tenantID,
 		Kind:          kind,
 		AmountMicro:   amount,
 		Status:        billingStatusCredited,
@@ -340,28 +348,42 @@ func (a *app) creditEvent(t *Tenant, externalRef, kind string, amount int64, ext
 		Note:          extra.Note,
 		CreditedAt:    &now,
 	}
+	insert := tx.Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "external_ref"}},
+		DoNothing: true,
+	}).Create(&ev)
+	if insert.Error != nil {
+		return BillingEvent{}, false, insert.Error
+	}
+	if insert.RowsAffected == 0 {
+		var existing BillingEvent
+		if err := tx.Where("external_ref = ?", externalRef).First(&existing).Error; err != nil {
+			return BillingEvent{}, false, err
+		}
+		return existing, false, nil // already credited; the unique index did its job
+	}
+	res := tx.Model(&Tenant{}).Where("id = ?", tenantID).
+		UpdateColumn("balance", gorm.Expr("balance + ?", amount))
+	if res.Error != nil {
+		return BillingEvent{}, false, res.Error
+	}
+	if res.RowsAffected == 0 {
+		return BillingEvent{}, false, fmt.Errorf("tenant %d disappeared while crediting", tenantID)
+	}
+	return ev, true, nil
+}
+
+// creditEvent records a unique credit and adds its amount to the tenant in one
+// transaction.
+func (a *app) creditEvent(t *Tenant, externalRef, kind string, amount int64, extra BillingEvent) (bool, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
 	credited := false
 	err := a.db.Transaction(func(tx *gorm.DB) error {
-		insert := tx.Clauses(clause.OnConflict{
-			Columns:   []clause.Column{{Name: "external_ref"}},
-			DoNothing: true,
-		}).Create(&ev)
-		if insert.Error != nil {
-			return insert.Error
-		}
-		if insert.RowsAffected == 0 {
-			return nil // already credited; the unique index did its job
-		}
-		res := tx.Model(&Tenant{}).Where("id = ?", t.ID).
-			UpdateColumn("balance", gorm.Expr("balance + ?", amount))
-		if res.Error != nil {
-			return res.Error
-		}
-		if res.RowsAffected == 0 {
-			return fmt.Errorf("tenant %d disappeared while crediting", t.ID)
-		}
-		credited = true
-		return nil
+		_, fresh, err := a.creditEventTx(tx, t.ID, externalRef, kind, amount, extra)
+		credited = fresh
+		return err
 	})
 	return credited, err
 }
@@ -1761,6 +1783,11 @@ func (a *app) routes() http.Handler {
 	mux.HandleFunc("POST /api/admin/tenants/{id}/regenerate-key", a.handleTenantRegenerateKey)
 	mux.HandleFunc("GET /api/admin/tenants/{id}/key", a.handleGetTenantKey)
 	mux.HandleFunc("GET /api/admin/invoices", a.handleInvoices)
+	mux.HandleFunc("POST /api/admin/invoices", a.handleCreateInvoice)
+	mux.HandleFunc("GET /api/admin/invoices/{ref}", a.handleGetInvoice)
+	mux.HandleFunc("POST /api/admin/invoices/{ref}/send", a.handleSendInvoice)
+	mux.HandleFunc("POST /api/admin/invoices/{ref}/void", a.handleVoidInvoice)
+	mux.HandleFunc("POST /api/admin/invoices/{ref}/mark-paid", a.handleMarkInvoicePaid)
 	mux.HandleFunc("GET /v1/invoice/{ref}", a.handleInvoiceByRef)
 	mux.HandleFunc("GET /api/admin/billing-events", a.handleListBillingEvents)
 	mux.HandleFunc("POST /api/admin/billing-events/{id}/approve", a.handleApproveBillingEvent)
@@ -2175,24 +2202,498 @@ func (a *app) handleApproveBillingEvent(w http.ResponseWriter, r *http.Request) 
 	})
 }
 
-func (a *app) handleInvoices(w http.ResponseWriter, r *http.Request) {
-	_, err := a.tenantFor(r)
-	if err != nil {
-		writeErr(w, http.StatusUnauthorized, "invalid tenant key")
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	// Return structured usage + subscription info for invoice cards (tenant-specific)
-	w.Write([]byte(`{"invoices":[{"ref":"current","status":"usage","subscription":"see /api/tenant","usage":"see gateway usage","note":"Use gateway /api/tenant for live usage; invoice references assigned by operator at vendor console."}]}`))
+// ---------------------------------------------------------------------------
+// Manual invoices (vendor-issued)
+// ---------------------------------------------------------------------------
+
+var (
+	errTenantRefRequired = errors.New("tenant_key or tenant_id is required")
+	errInvoiceNotPayable = errors.New("invoice is not payable in its current status")
+)
+
+type invoiceLineInput struct {
+	Description     string `json:"description"`
+	Quantity        int64  `json:"quantity"`
+	UnitAmountMicro int64  `json:"unit_amount_micro"`
 }
 
+// validInvoiceDate accepts the simple YYYY-MM-DD form used on printed invoices.
+func validInvoiceDate(s string) bool {
+	if s == "" {
+		return true
+	}
+	_, err := time.Parse("2006-01-02", s)
+	return err == nil
+}
+
+// normalizeInvoiceLines validates optional line items and returns their total.
+// A line's amount is stored so later description edits cannot change history.
+func normalizeInvoiceLines(inputs []invoiceLineInput) ([]InvoiceLine, int64, error) {
+	if len(inputs) > 100 {
+		return nil, 0, errors.New("too many invoice lines (max 100)")
+	}
+	lines := make([]InvoiceLine, 0, len(inputs))
+	var total int64
+	for i, in := range inputs {
+		desc := strings.TrimSpace(in.Description)
+		if desc == "" {
+			return nil, 0, fmt.Errorf("line %d: description is required", i+1)
+		}
+		if len(desc) > 200 {
+			return nil, 0, fmt.Errorf("line %d: description is too long", i+1)
+		}
+		qty := in.Quantity
+		if qty <= 0 {
+			return nil, 0, fmt.Errorf("line %d: quantity must be positive", i+1)
+		}
+		if in.UnitAmountMicro <= 0 {
+			return nil, 0, fmt.Errorf("line %d: unit_amount_micro must be positive", i+1)
+		}
+		if in.UnitAmountMicro > (1<<63-1)/qty || total > (1<<63-1)-qty*in.UnitAmountMicro {
+			return nil, 0, fmt.Errorf("line %d: amount overflow", i+1)
+		}
+		amount := qty * in.UnitAmountMicro
+		total += amount
+		lines = append(lines, InvoiceLine{
+			Description:     desc,
+			Quantity:        qty,
+			UnitAmountMicro: in.UnitAmountMicro,
+			AmountMicro:     amount,
+		})
+	}
+	return lines, total, nil
+}
+
+func (a *app) tenantFromRefs(id uint, key string) (*Tenant, error) {
+	switch {
+	case strings.TrimSpace(key) != "":
+		t := &Tenant{}
+		err := a.db.Where("key = ?", strings.TrimSpace(key)).First(t).Error
+		return t, err
+	case id != 0:
+		t := &Tenant{}
+		err := a.db.First(t, id).Error
+		return t, err
+	default:
+		return nil, errTenantRefRequired
+	}
+}
+
+func (a *app) tenantNameByID(id uint) string {
+	var t Tenant
+	if err := a.db.Select("name").First(&t, id).Error; err != nil {
+		return ""
+	}
+	return t.Name
+}
+
+func (a *app) loadInvoiceByRef(ref string) (Invoice, error) {
+	var inv Invoice
+	err := a.db.Where("ref = ?", strings.TrimSpace(ref)).First(&inv).Error
+	return inv, err
+}
+
+// attachTenantNames decorates invoice rows for the console without leaking the
+// tenant API key. It is safe to call with a single row.
+func (a *app) attachTenantNames(invoices []Invoice) {
+	if len(invoices) == 0 {
+		return
+	}
+	ids := make([]uint, 0, len(invoices))
+	seen := make(map[uint]bool)
+	for _, inv := range invoices {
+		if !seen[inv.TenantID] {
+			seen[inv.TenantID] = true
+			ids = append(ids, inv.TenantID)
+		}
+	}
+	var tenants []Tenant
+	if err := a.db.Select("id", "name").Where("id IN ?", ids).Find(&tenants).Error; err != nil {
+		return
+	}
+	names := make(map[uint]string, len(tenants))
+	for _, t := range tenants {
+		names[t.ID] = t.Name
+	}
+	for i := range invoices {
+		invoices[i].TenantName = names[invoices[i].TenantID]
+	}
+}
+
+// ensureNoCreditedRef refuses to credit a tenant twice for one invoice or
+// transaction, even when the first credit came from a different endpoint.
+func (a *app) ensureNoCreditedRef(tx *gorm.DB, tenantID uint, invoiceRef, transactionID string) error {
+	var credited BillingEvent
+	dup := tx.Where("tenant_id = ? AND status = ? AND "+
+		"((? <> '' AND invoice_ref = ?) OR (? <> '' AND transaction_id = ?))",
+		tenantID, billingStatusCredited,
+		invoiceRef, invoiceRef, transactionID, transactionID).First(&credited)
+	if dup.Error == nil {
+		return fmt.Errorf("%w by event %d", errAlreadyCredited, credited.ID)
+	}
+	if !errors.Is(dup.Error, gorm.ErrRecordNotFound) {
+		return dup.Error
+	}
+	return nil
+}
+
+// handleInvoices lists real manual invoices. Admin key sees all (optionally
+// filtered by tenant_id/status); tenant key sees only its own rows, which keeps
+// the DMS admin proxy on GATEWAY_API_KEY working unchanged.
+func (a *app) handleInvoices(w http.ResponseWriter, r *http.Request) {
+	var tenantID uint
+	if a.adminOK(r) {
+		if raw := strings.TrimSpace(r.URL.Query().Get("tenant_id")); raw != "" {
+			id, err := strconv.ParseUint(raw, 10, 64)
+			if err != nil || id == 0 {
+				writeErr(w, http.StatusBadRequest, "invalid tenant_id")
+				return
+			}
+			tenantID = uint(id)
+		}
+	} else {
+		t, err := a.tenantFor(r)
+		if err != nil {
+			writeErr(w, http.StatusUnauthorized, "invalid tenant key")
+			return
+		}
+		tenantID = t.ID
+	}
+
+	q := a.db.Order("created_at desc").Limit(500)
+	if tenantID != 0 {
+		q = q.Where("tenant_id = ?", tenantID)
+	}
+	if status := strings.TrimSpace(r.URL.Query().Get("status")); status != "" {
+		q = q.Where("status = ?", status)
+	}
+	var invoices []Invoice
+	if err := q.Find(&invoices).Error; err != nil {
+		log.Printf("[invoices] list failed: %v", err)
+		writeErr(w, http.StatusInternalServerError, "could not list invoices")
+		return
+	}
+	a.attachTenantNames(invoices)
+	// `invoices` preserves the shape of the old DMS proxy placeholder; `data`
+	// is the shape used by the vendor console and newer callers.
+	writeJSON(w, http.StatusOK, map[string]any{"data": invoices, "invoices": invoices})
+}
+
+// handleCreateInvoice creates a draft. Nothing is charged or credited yet;
+// issuing and sending are separate operator actions.
+func (a *app) handleCreateInvoice(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAdmin(w, r) {
+		return
+	}
+	var req struct {
+		Ref         string             `json:"ref"`
+		TenantID    uint               `json:"tenant_id"`
+		TenantKey   string             `json:"tenant_key"`
+		AmountMicro int64              `json:"amount_micro"`
+		Currency    string             `json:"currency"`
+		PeriodStart string             `json:"period_start"`
+		PeriodEnd   string             `json:"period_end"`
+		DueDate     string             `json:"due_date"`
+		Lines       []invoiceLineInput `json:"lines"`
+		Note        string             `json:"note"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "bad body")
+		return
+	}
+	ref := strings.TrimSpace(req.Ref)
+	if !invoiceRefRE.MatchString(ref) {
+		writeErr(w, http.StatusBadRequest, "ref must be 3-128 characters: letters, digits, '.', '_', ':', '-'")
+		return
+	}
+	t, err := a.tenantFromRefs(req.TenantID, req.TenantKey)
+	if err != nil {
+		if errors.Is(err, errTenantRefRequired) {
+			writeErr(w, http.StatusBadRequest, err.Error())
+		} else if errors.Is(err, gorm.ErrRecordNotFound) {
+			writeErr(w, http.StatusNotFound, "tenant not found")
+		} else {
+			writeErr(w, http.StatusInternalServerError, "could not load tenant")
+		}
+		return
+	}
+	lines, lineTotal, err := normalizeInvoiceLines(req.Lines)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	amount := req.AmountMicro
+	if len(lines) > 0 {
+		if amount > 0 && amount != lineTotal {
+			writeErr(w, http.StatusBadRequest, "amount_micro does not match the sum of lines")
+			return
+		}
+		amount = lineTotal
+	}
+	if amount <= 0 {
+		writeErr(w, http.StatusBadRequest, "amount_micro must be positive")
+		return
+	}
+	currency := strings.ToUpper(strings.TrimSpace(req.Currency))
+	if currency == "" {
+		currency = "USD"
+	}
+	if len(currency) != 3 {
+		writeErr(w, http.StatusBadRequest, "currency must be a 3-letter code")
+		return
+	}
+	for _, c := range currency {
+		if c < 'A' || c > 'Z' {
+			writeErr(w, http.StatusBadRequest, "currency must be a 3-letter code")
+			return
+		}
+	}
+	for _, d := range []string{req.PeriodStart, req.PeriodEnd, req.DueDate} {
+		if !validInvoiceDate(d) {
+			writeErr(w, http.StatusBadRequest, "dates must be YYYY-MM-DD")
+			return
+		}
+	}
+	if req.PeriodStart != "" && req.PeriodEnd != "" && req.PeriodStart > req.PeriodEnd {
+		writeErr(w, http.StatusBadRequest, "period_start must not be after period_end")
+		return
+	}
+	var existing Invoice
+	if a.db.Where("ref = ?", ref).First(&existing).Error == nil {
+		writeErr(w, http.StatusConflict, "invoice ref already exists")
+		return
+	}
+	inv := Invoice{
+		Ref:         ref,
+		TenantID:    t.ID,
+		Status:      invoiceStatusDraft,
+		Currency:    currency,
+		AmountMicro: amount,
+		PeriodStart: strings.TrimSpace(req.PeriodStart),
+		PeriodEnd:   strings.TrimSpace(req.PeriodEnd),
+		DueDate:     strings.TrimSpace(req.DueDate),
+		Lines:       lines,
+		Note:        strings.TrimSpace(req.Note),
+	}
+	if err := a.db.Create(&inv).Error; err != nil {
+		log.Printf("[invoices] create failed: ref=%s err=%v", ref, err)
+		writeErr(w, http.StatusInternalServerError, "could not create invoice")
+		return
+	}
+	inv.TenantName = a.tenantNameByID(inv.TenantID)
+	log.Printf("[invoices] created ref=%s tenant=%d amount_micro=%d", inv.Ref, inv.TenantID, inv.AmountMicro)
+	writeJSON(w, http.StatusCreated, inv)
+}
+
+// handleGetInvoice is the admin/console detail endpoint used by the printable
+// view. It never returns another tenant's API key.
+func (a *app) handleGetInvoice(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAdmin(w, r) {
+		return
+	}
+	inv, err := a.loadInvoiceByRef(r.PathValue("ref"))
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			writeErr(w, http.StatusNotFound, "invoice not found")
+		} else {
+			writeErr(w, http.StatusInternalServerError, "could not load invoice")
+		}
+		return
+	}
+	inv.TenantName = a.tenantNameByID(inv.TenantID)
+	writeJSON(w, http.StatusOK, inv)
+}
+
+// handleInvoiceByRef is the tenant-facing counterpart. A tenant key can only
+// read an invoice whose tenant_id matches its own key.
 func (a *app) handleInvoiceByRef(w http.ResponseWriter, r *http.Request) {
-	_, err := a.tenantFor(r)
+	t, err := a.tenantFor(r)
 	if err != nil {
 		writeErr(w, http.StatusUnauthorized, "invalid tenant key")
 		return
 	}
-	ref := r.PathValue("ref")
-	w.Header().Set("Content-Type", "application/json")
-	w.Write([]byte(`{"invoice_ref":"` + ref + `","status":"structured","format":"json","note":"Use browser Print-to-PDF for PDF download."}`))
+	var inv Invoice
+	err = a.db.Where("ref = ? AND tenant_id = ?", r.PathValue("ref"), t.ID).First(&inv).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			writeErr(w, http.StatusNotFound, "invoice not found")
+		} else {
+			writeErr(w, http.StatusInternalServerError, "could not load invoice")
+		}
+		return
+	}
+	inv.TenantName = a.tenantNameByID(inv.TenantID)
+	writeJSON(w, http.StatusOK, inv)
+}
+
+func (a *app) handleSendInvoice(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAdmin(w, r) {
+		return
+	}
+	// Serialize with markInvoicePaid so a send/void cannot land between its
+	// load and the conditional status update that commits the credit.
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	inv, err := a.loadInvoiceByRef(r.PathValue("ref"))
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "invoice not found")
+		return
+	}
+	changed := false
+	if inv.Status != invoiceStatusSent {
+		if inv.Status != invoiceStatusDraft {
+			writeErr(w, http.StatusConflict, "only a draft invoice can be sent")
+			return
+		}
+		now := time.Now().UTC()
+		res := a.db.Model(&Invoice{}).
+			Where("id = ? AND status = ?", inv.ID, invoiceStatusDraft).
+			Updates(map[string]any{"status": invoiceStatusSent, "sent_at": now})
+		if res.Error != nil {
+			writeErr(w, http.StatusInternalServerError, "could not send invoice")
+			return
+		}
+		if res.RowsAffected == 0 {
+			inv, _ = a.loadInvoiceByRef(inv.Ref)
+			writeJSON(w, http.StatusOK, map[string]any{"invoice": inv, "changed": false})
+			return
+		}
+		inv.Status, inv.SentAt, changed = invoiceStatusSent, &now, true
+	}
+	inv.TenantName = a.tenantNameByID(inv.TenantID)
+	writeJSON(w, http.StatusOK, map[string]any{"invoice": inv, "changed": changed})
+}
+
+func (a *app) handleVoidInvoice(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAdmin(w, r) {
+		return
+	}
+	// See handleSendInvoice: all invoice state transitions share this lock.
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	inv, err := a.loadInvoiceByRef(r.PathValue("ref"))
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "invoice not found")
+		return
+	}
+	changed := false
+	if inv.Status != invoiceStatusVoid {
+		if inv.Status == invoiceStatusPaid {
+			writeErr(w, http.StatusConflict, "a paid invoice cannot be voided")
+			return
+		}
+		now := time.Now().UTC()
+		res := a.db.Model(&Invoice{}).
+			Where("id = ? AND status IN ?", inv.ID, []string{invoiceStatusDraft, invoiceStatusSent}).
+			Updates(map[string]any{"status": invoiceStatusVoid, "void_at": now})
+		if res.Error != nil {
+			writeErr(w, http.StatusInternalServerError, "could not void invoice")
+			return
+		}
+		if res.RowsAffected == 0 {
+			inv, _ = a.loadInvoiceByRef(inv.Ref)
+			writeJSON(w, http.StatusOK, map[string]any{"invoice": inv, "changed": false})
+			return
+		}
+		inv.Status, inv.VoidAt, changed = invoiceStatusVoid, &now, true
+	}
+	inv.TenantName = a.tenantNameByID(inv.TenantID)
+	writeJSON(w, http.StatusOK, map[string]any{"invoice": inv, "changed": changed})
+}
+
+// markInvoicePaid credits the tenant exactly once and changes the invoice in a
+// single transaction. The credit reuses the billing_events unique index, so a
+// retry, a stale tenant proof or a separate trusted credit cannot double-pay.
+func (a *app) markInvoicePaid(ref, transactionID, proofURL, note string) (Invoice, bool, int64, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	var inv Invoice
+	changed := false
+	err := a.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("ref = ?", strings.TrimSpace(ref)).First(&inv).Error; err != nil {
+			return err
+		}
+		if inv.Status == invoiceStatusPaid {
+			return nil
+		}
+		if inv.Status != invoiceStatusDraft && inv.Status != invoiceStatusSent {
+			return errInvoiceNotPayable
+		}
+		txID := strings.TrimSpace(transactionID)
+		if err := a.ensureNoCreditedRef(tx, inv.TenantID, inv.Ref, txID); err != nil {
+			return err
+		}
+		externalRef := fmt.Sprintf("credit:%d:invoice:%s", inv.TenantID, inv.Ref)
+		extra := BillingEvent{
+			InvoiceRef:    inv.Ref,
+			TransactionID: txID,
+			ProofURL:      strings.TrimSpace(proofURL),
+			Note:          strings.TrimSpace(note),
+		}
+		ev, fresh, err := a.creditEventTx(tx, inv.TenantID, externalRef, billingKindInvoice, inv.AmountMicro, extra)
+		if err != nil {
+			return err
+		}
+		if !fresh && (ev.TenantID != inv.TenantID || ev.AmountMicro != inv.AmountMicro) {
+			return fmt.Errorf("%w with a different amount", errAlreadyCredited)
+		}
+		eventID := ev.ID
+		now := time.Now().UTC()
+		res := tx.Model(&Invoice{}).
+			Where("id = ? AND status IN ?", inv.ID, []string{invoiceStatusDraft, invoiceStatusSent}).
+			Updates(map[string]any{
+				"status":           invoiceStatusPaid,
+				"paid_at":          now,
+				"billing_event_id": eventID,
+			})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			// The invoice left the payable window after the load. Return an
+			// error so the credit insert and balance update roll back instead
+			// of paying a void/invalid invoice.
+			return fmt.Errorf("invoice changed before payment: %w", errInvoiceNotPayable)
+		}
+		inv.Status, inv.PaidAt, inv.BillingEventID = invoiceStatusPaid, &now, &eventID
+		changed = fresh
+		return nil
+	})
+	return inv, changed, a.tenantBalanceByID(inv.TenantID), err
+}
+
+func (a *app) handleMarkInvoicePaid(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAdmin(w, r) {
+		return
+	}
+	var req struct {
+		Transaction string `json:"transaction_id"`
+		ProofURL    string `json:"proof_url"`
+		Note        string `json:"note"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		writeErr(w, http.StatusBadRequest, "bad body")
+		return
+	}
+	inv, changed, balance, err := a.markInvoicePaid(r.PathValue("ref"), req.Transaction, req.ProofURL, req.Note)
+	if err != nil {
+		switch {
+		case errors.Is(err, gorm.ErrRecordNotFound):
+			writeErr(w, http.StatusNotFound, "invoice not found")
+		case errors.Is(err, errAlreadyCredited), errors.Is(err, errInvoiceNotPayable):
+			writeErr(w, http.StatusConflict, err.Error())
+		default:
+			log.Printf("[invoices] mark-paid failed: ref=%s err=%v", r.PathValue("ref"), err)
+			writeErr(w, http.StatusInternalServerError, "could not mark invoice paid")
+		}
+		return
+	}
+	inv.TenantName = a.tenantNameByID(inv.TenantID)
+	log.Printf("[invoices] mark-paid ref=%s tenant=%d changed=%t", inv.Ref, inv.TenantID, changed)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"invoice":       inv,
+		"changed":       changed,
+		"balance_micro": balance,
+	})
 }

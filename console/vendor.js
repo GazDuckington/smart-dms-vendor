@@ -69,6 +69,113 @@
     if(name==="cors") loadActiveOrigins();
   };
 
+  const fmtAmount = (n, cur) => (cur || "USD") + " " + ((n || 0) / 1e6).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const invoiceStatusBadge = (s) => s === "paid"
+    ? '<span class="badge on">paid</span>'
+    : s === "void" ? '<span class="badge off">void</span>'
+    : '<span class="badge">' + escapeHtml(s || "draft") + "</span>";
+
+  function parseInvoiceLines(text){
+    return String(text || "").split("\n").map(s=>s.trim()).filter(Boolean).map((line, i)=>{
+      const parts = line.split("|").map(s=>s.trim());
+      if(parts.length !== 3) throw new Error("Line " + (i+1) + " must be description|quantity|unit amount");
+      const qty = parseInt(parts[1], 10), unit = parseInt(parts[2], 10);
+      if(!(qty > 0) || !(unit > 0)) throw new Error("Line " + (i+1) + " needs positive quantity and unit amount");
+      return { description: parts[0], quantity: qty, unit_amount_micro: unit };
+    });
+  }
+
+  async function loadManualInvoices(tenantList){
+    const names = new Map((tenantList||[]).map(t=>[t.id, t.name||("Tenant "+t.id)]));
+    try{
+      const d = await api("/api/admin/invoices");
+      const rows = d.data||[];
+      $("manualInvoiceRows").innerHTML = rows.length
+        ? rows.map(inv=>{
+            const ref = escapeHtml(inv.ref);
+            return '<tr><td><code>'+ref+'</code></td><td>'+escapeHtml(inv.tenant_name||names.get(inv.tenant_id)||("Tenant "+inv.tenant_id))+'</td><td>'+escapeHtml((inv.period_start||"")+(inv.period_end?" → "+inv.period_end:""))+'</td><td>'+escapeHtml(fmtAmount(inv.amount_micro, inv.currency))+'</td><td>'+invoiceStatusBadge(inv.status)+'</td><td>'+(inv.billing_event_id?'<code>#'+escapeHtml(inv.billing_event_id)+'</code>':'<span class="muted">—</span>')+'</td><td class="right"><button class="ghost" data-act="invprint" data-ref="'+ref+'">Print</button> '+(inv.status==="draft"?'<button class="ghost" data-act="invsend" data-ref="'+ref+'">Send</button>':'')+(inv.status==="draft"||inv.status==="sent"?' <button class="act" data-act="invpaid" data-ref="'+ref+'">Mark paid</button> <button class="danger" data-act="invvoid" data-ref="'+ref+'">Void</button>':'')+'</td></tr>';
+          }).join("")
+        : '<tr><td colspan="7" class="muted">No manual invoices yet.</td></tr>';
+    }catch(e){
+      $("manualInvoiceRows").innerHTML = '<tr><td colspan="7" class="muted">Error: '+escapeHtml(e.message)+'</td></tr>';
+    }
+  }
+
+  window.createInvoice = async function(){
+    try{
+      const tenantId = parseInt($("iTenant").value, 10);
+      if(!(tenantId > 0)){ alert("Select a tenant."); return; }
+      let ref = $("iRef").value.trim();
+      if(!ref){
+        ref = "INV-" + new Date().toISOString().slice(0,10).replace(/-/g,"") + "-" + Math.random().toString(36).slice(2,6).toUpperCase();
+        $("iRef").value = ref;
+      }
+      const lines = parseInvoiceLines($("iLines").value);
+      const amountRaw = $("iAmount").value.trim();
+      const body = {
+        ref, tenant_id: tenantId, currency: $("iCurrency").value.trim() || "USD",
+        period_start: $("iPeriodStart").value, period_end: $("iPeriodEnd").value,
+        due_date: $("iDueDate").value, note: $("iNote").value.trim()
+      };
+      if(amountRaw) body.amount_micro = parseInt(amountRaw, 10);
+      if(lines.length) body.lines = lines;
+      await api("/api/admin/invoices", "POST", body);
+      $("iRef").value = ""; $("iAmount").value = ""; $("iLines").value = ""; $("iNote").value = "";
+      await loadInvoices();
+    }catch(e){ alert(e.message); }
+  };
+
+  async function printInvoice(ref){
+    const win = window.open("", "_blank");
+    if(!win){ alert("Popup blocked — allow popups for this console and try again."); return; }
+    win.document.write('<!doctype html><html><head><title>Invoice '+escapeHtml(ref)+'</title></head><body><p>Loading invoice…</p></body></html>');
+    win.document.close();
+    try{
+      const inv = await api("/api/admin/invoices/"+encodeURIComponent(ref));
+      const cur = inv.currency || "USD";
+      const lines = (inv.lines && inv.lines.length ? inv.lines : [{description:"Billing adjustment", quantity:1, unit_amount_micro:inv.amount_micro, amount_micro:inv.amount_micro}])
+        .map(l=>'<tr><td>'+escapeHtml(l.description)+'</td><td style="text-align:right">'+escapeHtml(l.quantity)+'</td><td style="text-align:right">'+escapeHtml(fmtAmount(l.unit_amount_micro,cur))+'</td><td style="text-align:right">'+escapeHtml(fmtAmount(l.amount_micro,cur))+'</td></tr>').join("");
+      const html = '<!doctype html><html><head><meta charset="utf-8"><title>Invoice '+escapeHtml(inv.ref)+'</title>'+
+        '<style>body{font:14px/1.5 system-ui,sans-serif;color:#111;background:#fff;margin:40px;max-width:850px}'+
+        'h1{font-size:22px;margin:0 0 4px}.muted{color:#555;font-size:12px}table{width:100%;border-collapse:collapse;margin-top:20px}'+
+        'th,td{padding:8px;border-bottom:1px solid #ddd;text-align:left}th{font-size:12px;text-transform:uppercase;color:#555}'+
+        '.total td{font-weight:700;border-top:2px solid #111;border-bottom:none}.note{margin-top:24px;white-space:pre-wrap}'+
+        '@media print{body{margin:0;max-width:none}.no-print{display:none}}</style></head><body>'+
+        '<div class="no-print"><button onclick="window.print()">Print / Save as PDF</button></div>'+
+        '<h1>Invoice '+escapeHtml(inv.ref)+'</h1>'+
+        '<p class="muted">Status: '+escapeHtml(inv.status)+' · Issued: '+escapeHtml((inv.created_at||"").slice(0,10))+'</p>'+
+        '<p><strong>'+escapeHtml(inv.tenant_name||("Tenant "+inv.tenant_id))+'</strong><br>'+
+        'Billing period: '+escapeHtml(inv.period_start||"—")+' to '+escapeHtml(inv.period_end||"—")+'<br>'+
+        'Due date: '+escapeHtml(inv.due_date||"—")+'</p>'+
+        '<table><thead><tr><th>Description</th><th style="text-align:right">Qty</th><th style="text-align:right">Unit</th><th style="text-align:right">Amount</th></tr></thead><tbody>'+lines+'</tbody>'+
+        '<tfoot><tr class="total"><td colspan="3">Total</td><td style="text-align:right">'+escapeHtml(fmtAmount(inv.amount_micro,cur))+'</td></tr></tfoot></table>'+
+        (inv.note?'<p class="note"><strong>Note</strong><br>'+escapeHtml(inv.note)+'</p>':'')+
+        '<p class="muted">Paid invoices add prepaid balance through the gateway billing ledger. Keep this reference for reconciliation.</p></body></html>';
+      win.document.open(); win.document.write(html); win.document.close();
+      setTimeout(()=>{ win.focus(); win.print(); }, 250);
+    }catch(e){
+      win.document.body.innerHTML = '<p style="color:#b91c1c">Could not load invoice: '+escapeHtml(e.message)+'</p>';
+      alert(e.message);
+    }
+  }
+
+  window.invoiceAction = async function(act, ref){
+    if(!ref) return;
+    if(act === "invprint"){ printInvoice(ref); return; }
+    try{
+      if(act === "invsend") await api("/api/admin/invoices/"+encodeURIComponent(ref)+"/send", "POST");
+      if(act === "invvoid" && confirm("Void invoice "+ref+"? It cannot be paid afterwards.")) await api("/api/admin/invoices/"+encodeURIComponent(ref)+"/void", "POST");
+      if(act === "invpaid"){
+        const tx = prompt("Payment transaction ID (optional):", "") || "";
+        if(!confirm("Mark invoice "+ref+" paid? This credits the tenant exactly once.")) return;
+        const body = tx ? { transaction_id: tx } : {};
+        await api("/api/admin/invoices/"+encodeURIComponent(ref)+"/mark-paid", "POST", body);
+      }
+      await loadInvoices();
+      await loadTenants();
+    }catch(e){ alert(e.message); }
+  };
+
   // Usage + billing event view for the operator. Per-model usage comes from
   // the tenants table; pending proofs are reviewed here before approval.
   async function loadInvoices(){
@@ -77,6 +184,8 @@
     try{
       const td = await api("/api/admin/tenants");
       const list = td.data||[];
+      const sel = $("iTenant");
+      if(sel) sel.innerHTML = list.map(t=>'<option value="'+escapeHtml(t.id)+'">'+escapeHtml(t.name||("Tenant "+t.id))+'</option>').join("");
       const perTenant = await Promise.all(list.map(async (t)=>{
         try{
           const d = await api("/api/admin/tenants/"+t.id+"/usage-by-model");
@@ -98,9 +207,11 @@
             return '<tr><td>'+escapeHtml(names.get(ev.tenant_id)||("Tenant "+ev.tenant_id))+'</td><td><code>'+escapeHtml(ev.external_ref)+'</code></td><td>'+escapeHtml(ev.invoice_ref||"")+'</td><td>'+escapeHtml(ev.transaction_id||"")+'</td><td>'+escapeHtml(fmtMicro(ev.amount_micro||0))+'</td><td>'+status+'</td><td>'+act+'</td></tr>';
           }).join("")
         : '<tr><td colspan="7" class="muted">No billing events yet.</td></tr>';
+      await loadManualInvoices(list);
     }catch(e){
       $("invoiceRows").innerHTML = '<tr><td colspan="8" class="muted">Error: '+escapeHtml(e.message)+'</td></tr>';
       $("billingEventRows").innerHTML = '<tr><td colspan="7" class="muted">Error: '+escapeHtml(e.message)+'</td></tr>';
+      $("manualInvoiceRows").innerHTML = '<tr><td colspan="7" class="muted">Error: '+escapeHtml(e.message)+'</td></tr>';
     }
   }
   window.loadInvoices = loadInvoices;
@@ -231,6 +342,7 @@
     const btn = e.target.closest("button[data-act]");
     if(!btn) return;
     const act = btn.dataset.act, id = parseInt(btn.dataset.id,10);
+    if(act && act.indexOf("inv") === 0){ invoiceAction(act, btn.dataset.ref); return; }
     if(act==="top") topup(id);
     if(act==="showkey") showTenantKey(id);
     if(act==="regen") regenKey(id);
