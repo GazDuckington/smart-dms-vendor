@@ -8,6 +8,13 @@
 #     holding the vendor's key (e.g. OPENAI_API_KEY).
 #
 # Prices are per 1M tokens in micro-USD (1_000_000 = $1.00). 0 = free model.
+#
+# Billing: every chat call reserves this many output tokens for the pre-flight
+# affordability check when its task does not set num_predict. The same value
+# caps provider output, so a client cannot dodge the reserve by changing
+# "task". Raise it if a deployment needs longer replies.
+billing:
+  default_output_reserve_tokens: 4096
 
 providers:
   ollama:

@@ -47,7 +47,9 @@ make up                 # Postgres → migrate → gateway + ollama + anydoc
 
 - `config.yaml` (live-mounted read-only into the container and the Ollama
   container): model catalog, provider keys, vendor prompt templates, per-model
-  token pricing. Edit + `make model-sync` or restart to apply — no rebuild.
+  token pricing and `billing.default_output_reserve_tokens` (global chat output
+  cap / spend reserve). Edit + `make model-sync` or restart to apply — no
+  rebuild.
 - `.env`: `GATEWAY_ADMIN_KEY`, `OLLAMA_*`, `POSTGRES_*`, `ANYDOC_PORT`.
   Browser CORS has **no global env setting** — see below.
 
@@ -81,15 +83,23 @@ credit operations are safe to retry:
   remains the amount actually removed from the balance so totals stay honest.
   Historical rows are backfilled to `attempted_cost_micro = cost_micro` by
   migration `000004`.
-- Before a paid provider call, the gateway rejects a request with `402` when
-  the estimated input cost plus any configured `num_predict` output reserve
-  exceeds the prepaid balance. For tasks without `num_predict`, output is only
-  known afterward; an unaffordable reply is still delivered but recorded as
-  `insufficient` for reconciliation. Zero balance remains a hard stop even for
+- Before a paid provider call, the gateway reserves the estimated worst-case
+  cost against **available** balance (DB balance minus in-flight holds) and
+  rejects with `402` when it does not fit. Concurrent calls therefore cannot
+  all spend the same remaining credit. The hold is released and settled by the
+  real token counts in `meter()`. Zero balance remains a hard stop even for
   free models.
+- Every chat call reserves `billing.default_output_reserve_tokens` output
+  tokens when its task does not set `num_predict`, and the same value caps the
+  provider's `num_predict`. A client cannot avoid the reserve by omitting or
+  changing `task`; a task override still wins. Estimates are deliberately
+  coarse (bytes/4) and actual output is capped, so unusually expensive inputs
+  can still settle as `insufficient` and are recorded for reconciliation.
 - Top-ups and payment notifications accept an `idempotency_key`. Repeating the
-  same key never credits twice. For compatibility, `transaction_id` and then
-  `invoice_ref` are used as fallback keys for `POST /v1/tenant-status`.
+  same key never credits twice. `transaction_id` and then `invoice_ref` are
+  fallback keys. Tenant proofs and trusted credits use **separate namespaces**
+  (`pending:<tenant>:<ref>` vs `credit:<tenant>:<ref>`), so a tenant cannot
+  pre-claim the key of a later legitimate payment notification.
 
   ```bash
   # Admin-key credit (credits immediately; retry-safe)
@@ -97,22 +107,29 @@ credit operations are safe to retry:
     -H "X-API-Key: $GATEWAY_ADMIN_KEY" -H 'Content-Type: application/json' \
     -d '{"amount_micro":1000000,"idempotency_key":"PAY-2026-11-001"}'
 
-  # Tenant-submitted proof (recorded as pending; never self-credits)
+  # Tenant-submitted proof (recorded as pending; NEVER credits)
   curl -X POST http://localhost:8091/v1/tenant-status \
     -H "X-API-Key: $TENANT_KEY" -H 'Content-Type: application/json' \
     -d '{"status":"paid","invoice_ref":"INV-1","transaction_id":"TX-1","amount_micro":1000000,"proof_url":"https://pay.test/INV-1"}'
 
-  # Operator reviews and approves exactly once
+  # Trusted payment notification (admin key only; credits immediately)
+  curl -X POST http://localhost:8091/api/admin/payment-proof \
+    -H "X-API-Key: $GATEWAY_ADMIN_KEY" -H 'Content-Type: application/json' \
+    -d '{"tenant_key":"...","invoice_ref":"INV-1","transaction_id":"TX-1","amount_micro":1000000}'
+
+  # Operator reviews and approves pending proofs exactly once
   curl http://localhost:8091/api/admin/billing-events \
     -H "X-API-Key: $GATEWAY_ADMIN_KEY"
   curl -X POST http://localhost:8091/api/admin/billing-events/1/approve \
     -H "X-API-Key: $GATEWAY_ADMIN_KEY"
   ```
 
-  A trusted caller using `GATEWAY_ADMIN_KEY` on `/v1/tenant-status` may credit
-  directly by including `tenant_key` or `tenant_id`; a tenant key only records
-  a pending proof. `GET /api/tenant` and the admin tenant views also expose
-  `usage_this_month.attempted_cost_micro` and `unpaid_calls`.
+  `/v1/tenant-status` always authenticates with a **tenant** key and can only
+  create pending proofs. Crediting lives on `/api/admin/payment-proof`, which
+  requires `GATEWAY_ADMIN_KEY`; body-supplied `tenant_key`/`tenant_id` fields
+  are ignored on the tenant endpoint. `GET /api/tenant` and the admin tenant
+  views also expose `usage_this_month.attempted_cost_micro` and
+  `unpaid_calls`.
 
 ## Notes
 

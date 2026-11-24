@@ -69,8 +69,8 @@
     if(name==="cors") loadActiveOrigins();
   };
 
-  // Read-only view of the effective CORS allow-list. The tenants table is the
-  // source of truth: only enabled tenants contribute origins.
+  // Usage + billing event view for the operator. Per-model usage comes from
+  // the tenants table; pending proofs are reviewed here before approval.
   async function loadInvoices(){
     $("invoiceRows").innerHTML = '<tr><td colspan="8" class="muted">Loading…</td></tr>';
     $("billingEventRows").innerHTML = '<tr><td colspan="7" class="muted">Loading…</td></tr>';
@@ -114,6 +114,8 @@
     }catch(e){ alert(e.message); }
   };
 
+  // Read-only view of the effective CORS allow-list. The tenants table is the
+  // source of truth: only enabled tenants contribute origins.
   async function loadActiveOrigins(){
     const d = await api("/api/admin/tenants");
     const seen = new Set(), out = [];

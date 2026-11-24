@@ -64,11 +64,31 @@ func (t PromptTemplate) editPhrase() string {
 	return ""
 }
 
+// BillingConfig controls the pre-flight spend guard. DefaultOutputReserveTokens
+// is applied to every chat call that does not pin num_predict in its task, so
+// a client cannot avoid the output reserve by omitting or changing "task".
+type BillingConfig struct {
+	DefaultOutputReserveTokens int `yaml:"default_output_reserve_tokens"`
+}
+
 // Config is the operator-owned gateway configuration (mounted read-only).
 type Config struct {
 	Providers map[string]ProviderConfig `yaml:"providers"`
 	Models    []ModelConfig             `yaml:"models"`
 	Prompts   map[string]PromptTemplate `yaml:"prompts"`
+	Billing   BillingConfig             `yaml:"billing"`
+}
+
+// outputReserveTokens returns the output tokens reserved for a task. A task
+// override always wins; otherwise the operator's global default applies.
+func (c *Config) outputReserveTokens(tpl PromptTemplate) int64 {
+	if tpl.NumPredict > 0 {
+		return int64(tpl.NumPredict)
+	}
+	if c != nil && c.Billing.DefaultOutputReserveTokens > 0 {
+		return int64(c.Billing.DefaultOutputReserveTokens)
+	}
+	return 0
 }
 
 func loadGatewayConfig(path string) (*Config, error) {

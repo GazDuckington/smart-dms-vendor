@@ -174,6 +174,57 @@ func TestPreflightRejectsUnaffordableInput(t *testing.T) {
 	}
 }
 
+func TestUnknownTaskUsesGlobalOutputReserve(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": "reply"}}},
+			"usage":   map[string]any{"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+		})
+	}))
+	t.Cleanup(srv.Close)
+
+	a, tenant := testApp(t, []ModelConfig{
+		{ID: "gpt-mini", Kind: "chat", Provider: "openai", Price1MOutMicro: 1_000_000},
+	})
+	a.cfg.Providers["openai"] = ProviderConfig{BaseURL: srv.URL, APIKeyEnv: "X"}
+	// No task in the body: the operator's global reserve must still apply.
+	a.cfg.Billing.DefaultOutputReserveTokens = 4
+	a.db.Model(&Tenant{}).Where("id = ?", tenant.ID).UpdateColumn("balance", 3)
+
+	w := doJSON(t, a.routes(), "POST", "/v1/chat/completions", tenant.Key, map[string]any{
+		"model":    "gpt-mini",
+		"messages": []map[string]string{{"role": "user", "content": "hi"}},
+	})
+	if w.Code != http.StatusPaymentRequired {
+		t.Fatalf("status = %d, want 402 (body=%s)", w.Code, w.Body.String())
+	}
+	if calls != 0 {
+		t.Fatalf("provider called %d times, want 0", calls)
+	}
+}
+
+func TestReserveSpendAccountsForInflightCalls(t *testing.T) {
+	a, tenant := testApp(t, []ModelConfig{
+		{ID: "gpt-mini", Kind: "chat", Provider: "openai", Price1MInMicro: 1_000_000},
+	})
+	m := &a.cfg.Models[0]
+	a.db.Model(&Tenant{}).Where("id = ?", tenant.ID).UpdateColumn("balance", 10)
+
+	id, err := a.reserveSpend(tenant, m, 6, 0)
+	if err != nil {
+		t.Fatalf("first reservation: %v", err)
+	}
+	if _, err := a.reserveSpend(tenant, m, 6, 0); err == nil {
+		t.Fatal("second concurrent reservation should fail against held balance")
+	}
+	a.releaseSpend(id)
+	if _, err := a.reserveSpend(tenant, m, 6, 0); err != nil {
+		t.Fatalf("reservation after release: %v", err)
+	}
+}
+
 func TestMeterRecordsInsufficientCharge(t *testing.T) {
 	srv := fakeOpenAI(t)
 	a, tenant := testApp(t, []ModelConfig{
@@ -182,6 +233,9 @@ func TestMeterRecordsInsufficientCharge(t *testing.T) {
 		{ID: "gpt-mini", Kind: "chat", Provider: "openai", Price1MOutMicro: 1_000_000},
 	})
 	a.cfg.Providers["openai"] = ProviderConfig{BaseURL: srv.URL, APIKeyEnv: "X"}
+	// Reserve only 1 output token so the real 5-token reply still exceeds the
+	// remaining balance and exercises the insufficient-charge ledger path.
+	a.cfg.Billing.DefaultOutputReserveTokens = 1
 	a.db.Model(&Tenant{}).Where("id = ?", tenant.ID).UpdateColumn("balance", 1)
 
 	w := doJSON(t, a.routes(), "POST", "/v1/chat/completions", tenant.Key, map[string]any{
@@ -269,7 +323,7 @@ func TestTenantProofPendingThenApprovedOnce(t *testing.T) {
 	}
 
 	var ev BillingEvent
-	if err := a.db.Where("external_ref = ?", "proof:"+strconv.Itoa(int(tenant.ID))+":TX-9").First(&ev).Error; err != nil {
+	if err := a.db.Where("external_ref = ?", "pending:"+strconv.Itoa(int(tenant.ID))+":TX-9").First(&ev).Error; err != nil {
 		t.Fatal(err)
 	}
 	approvePath := "/api/admin/billing-events/" + strconv.Itoa(int(ev.ID)) + "/approve"
@@ -299,10 +353,19 @@ func TestTenantProofPendingThenApprovedOnce(t *testing.T) {
 
 func TestAdminProofCreditsDirectly(t *testing.T) {
 	a, tenant := testApp(t, nil)
-	w := doJSON(t, a.routes(), "POST", "/v1/tenant-status", a.adminKey, map[string]any{
+	r := a.routes()
+	proof := map[string]any{
 		"tenant_key": tenant.Key, "invoice_ref": "INV-ADMIN",
 		"transaction_id": "TX-ADMIN", "amount_micro": 2000,
-	})
+	}
+
+	// A tenant key must never be accepted on the crediting endpoint, even if
+	// the body contains a tenant_key field.
+	if w := doJSON(t, r, "POST", "/api/admin/payment-proof", tenant.Key, proof); w.Code != http.StatusUnauthorized {
+		t.Fatalf("tenant key on admin proof = %d, want 401", w.Code)
+	}
+
+	w := doJSON(t, r, "POST", "/api/admin/payment-proof", a.adminKey, proof)
 	if w.Code != http.StatusOK {
 		t.Fatalf("admin proof = %d, body=%s", w.Code, w.Body.String())
 	}
@@ -315,6 +378,47 @@ func TestAdminProofCreditsDirectly(t *testing.T) {
 	}
 	if got := a.tenantBalanceByID(tenant.ID); got != 10_002_000 {
 		t.Fatalf("balance = %d, want 10002000", got)
+	}
+}
+
+func TestTenantProofCannotPoisonAdminCreditKey(t *testing.T) {
+	a, tenant := testApp(t, nil)
+	r := a.routes()
+	shared := map[string]any{
+		"invoice_ref": "INV-SHARED", "transaction_id": "TX-SHARED",
+	}
+	tenantProof := map[string]any{
+		"invoice_ref": "INV-SHARED", "transaction_id": "TX-SHARED", "amount_micro": 1000,
+	}
+	adminCredit := map[string]any{
+		"tenant_key": tenant.Key, "invoice_ref": "INV-SHARED",
+		"transaction_id": "TX-SHARED", "amount_micro": 2000,
+	}
+
+	if w := doJSON(t, r, "POST", "/v1/tenant-status", tenant.Key, tenantProof); w.Code != http.StatusOK {
+		t.Fatalf("tenant proof = %d, body=%s", w.Code, w.Body.String())
+	}
+	w := doJSON(t, r, "POST", "/api/admin/payment-proof", a.adminKey, adminCredit)
+	if w.Code != http.StatusOK {
+		t.Fatalf("admin credit = %d, body=%s", w.Code, w.Body.String())
+	}
+	var res struct {
+		Status string `json:"status"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &res)
+	if res.Status != billingStatusCredited {
+		t.Fatalf("status = %q, want credited (shared ref %v)", res.Status, shared)
+	}
+	if got := a.tenantBalanceByID(tenant.ID); got != 10_002_000 {
+		t.Fatalf("balance = %d, want 10002000", got)
+	}
+	var events []BillingEvent
+	a.db.Order("id").Find(&events)
+	if len(events) != 2 {
+		t.Fatalf("billing events = %+v, want pending + credited", events)
+	}
+	if events[0].Status != billingStatusPending || events[1].Status != billingStatusCredited {
+		t.Fatalf("billing events = %+v, want pending then credited", events)
 	}
 }
 
