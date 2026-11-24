@@ -39,7 +39,18 @@
     <!-- ============================ ENGLISH ============================ -->
     <section id="en" class="anchor" lang="en">
       <h2>English</h2>
-      <p class="lead">This page is for the <strong>vendor superadmin</strong> operating the AI gateway. Tenant administrators see a shorter guide in <strong>Smart DMS → Settings → Billing</strong>. Do not share <code>GATEWAY_ADMIN_KEY</code> with tenants.</p>
+      <p class="lead">This page is for the <strong>vendor superadmin</strong> operating the AI gateway. Tenant administrators see a shorter, admin-only guide in <strong>Smart DMS → Admin → Billing docs</strong>. Do not share <code>GATEWAY_ADMIN_KEY</code> with tenants.</p>
+
+      <h3>Automatic vs manual</h3>
+      <table>
+        <thead><tr><th>Task</th><th>Handled by</th><th>Detail</th></tr></thead>
+        <tbody>
+          <tr><td>Token metering, reservation, debit, rejection and usage logging</td><td>Automatic — gateway</td><td>Happens on every chat/embedding call before and after provider compute. No operator action needed.</td></tr>
+          <tr><td>Per-user storage / AI-message soft quotas</td><td>Automatic — Smart DMS</td><td>Local enforcement only; these quotas never add gateway balance.</td></tr>
+          <tr><td>Top-up, trusted credit and proof approval</td><td>Manual — vendor admin</td><td>The gateway cannot verify a bank transfer, so a tenant proof stays <code>pending</code> until you approve it. Use the console, admin top-up or <code>/api/admin/payment-proof</code>.</td></tr>
+          <tr><td>Invoice / receipt and plan changes</td><td>Manual — operator + tenant</td><td>No real PDF invoices or self-service plan switching yet; use the payment processor's receipt and coordinate plan changes with the vendor.</td></tr>
+        </tbody>
+      </table>
 
       <h3>1. Money model</h3>
       <ul>
@@ -145,7 +156,18 @@
     <!-- ========================== BAHASA INDONESIA ========================== -->
     <section id="id" class="anchor" lang="id">
       <h2>Bahasa Indonesia</h2>
-      <p class="lead">Halaman ini untuk <strong>superadmin vendor</strong> yang mengoperasikan AI gateway. Administrator tenant melihat panduan yang lebih singkat di <strong>Smart DMS → Pengaturan → Penagihan</strong>. Jangan bagikan <code>GATEWAY_ADMIN_KEY</code> kepada tenant.</p>
+      <p class="lead">Halaman ini untuk <strong>superadmin vendor</strong> yang mengoperasikan AI gateway. Administrator tenant melihat panduan singkat khusus admin di <strong>Smart DMS → Admin → Dokumen penagihan</strong>. Jangan bagikan <code>GATEWAY_ADMIN_KEY</code> kepada tenant.</p>
+
+      <h3>Otomatis vs manual</h3>
+      <table>
+        <thead><tr><th>Tugas</th><th>Ditangani oleh</th><th>Detail</th></tr></thead>
+        <tbody>
+          <tr><td>Metering, reservasi, pemotongan, penolakan, dan log pemakaian token</td><td>Otomatis — gateway</td><td>Terjadi pada setiap panggilan chat/embedding sebelum dan sesudah komputasi provider. Tidak perlu tindakan operator.</td></tr>
+          <tr><td>Kuota lunak penyimpanan / pesan AI per pengguna</td><td>Otomatis — Smart DMS</td><td>Hanya penegakan lokal; kuota ini tidak pernah menambah saldo gateway.</td></tr>
+          <tr><td>Top-up, kredit tepercaya, dan persetujuan bukti</td><td>Manual — admin vendor</td><td>Gateway tidak bisa memverifikasi transfer bank, sehingga bukti tenant tetap <code>pending</code> sampai Anda menyetujuinya. Gunakan konsol, top-up admin, atau <code>/api/admin/payment-proof</code>.</td></tr>
+          <tr><td>Invoice / kwitansi dan perubahan paket</td><td>Manual — operator + tenant</td><td>Invoice PDF sungguhan dan pergantian paket mandiri belum tersedia; gunakan kwitansi processor pembayaran dan koordinasikan perubahan paket dengan vendor.</td></tr>
+        </tbody>
+      </table>
 
       <h3>1. Model uang</h3>
       <ul>
