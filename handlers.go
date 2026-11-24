@@ -164,9 +164,10 @@ func (a *app) originAllowed(r *http.Request, origin string) bool {
 }
 
 var (
-	errUnauthorized = fmt.Errorf("invalid tenant key")
-	errForbidden    = fmt.Errorf("tenant disabled")
-	errNoBalance    = fmt.Errorf("insufficient balance")
+	errUnauthorized    = fmt.Errorf("invalid tenant key")
+	errForbidden       = fmt.Errorf("tenant disabled")
+	errNoBalance       = fmt.Errorf("insufficient balance")
+	errAlreadyCredited = fmt.Errorf("payment reference already credited")
 )
 
 // adminOK reports whether the request carries the vendor admin key
@@ -420,6 +421,22 @@ func (a *app) approveBillingEvent(id uint) (BillingEvent, bool, error) {
 		}
 		if ev.AmountMicro <= 0 {
 			return errors.New("billing event has no credit amount")
+		}
+		// A tenant can submit a pending proof for a payment that was later
+		// credited through the trusted endpoint. Approving that stale row would
+		// credit the same invoice twice, so refuse when another credited event
+		// for this tenant shares the transaction or invoice reference.
+		var credited BillingEvent
+		dup := tx.Where("tenant_id = ? AND status = ? AND id <> ? AND "+
+			"((? <> '' AND transaction_id = ?) OR (? <> '' AND invoice_ref = ?))",
+			ev.TenantID, billingStatusCredited, ev.ID,
+			ev.TransactionID, ev.TransactionID, ev.InvoiceRef, ev.InvoiceRef).
+			First(&credited)
+		if dup.Error == nil {
+			return fmt.Errorf("%w by event %d", errAlreadyCredited, credited.ID)
+		}
+		if !errors.Is(dup.Error, gorm.ErrRecordNotFound) {
+			return dup.Error
 		}
 		now := time.Now().UTC()
 		res := tx.Model(&BillingEvent{}).
@@ -2140,6 +2157,10 @@ func (a *app) handleApproveBillingEvent(w http.ResponseWriter, r *http.Request) 
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			writeErr(w, http.StatusNotFound, "billing event not found")
+			return
+		}
+		if errors.Is(err, errAlreadyCredited) {
+			writeErr(w, http.StatusConflict, err.Error())
 			return
 		}
 		log.Printf("[billing-events] approve failed: id=%d err=%v", id, err)

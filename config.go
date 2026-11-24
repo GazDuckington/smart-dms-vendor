@@ -64,6 +64,11 @@ func (t PromptTemplate) editPhrase() string {
 	return ""
 }
 
+// defaultOutputReserveTokens protects deployments that upgrade the binary but
+// keep an older config.yaml without a billing section. Without a nonzero
+// default the output reserve would silently fail open.
+const defaultOutputReserveTokens = 4096
+
 // BillingConfig controls the pre-flight spend guard. DefaultOutputReserveTokens
 // is applied to every chat call that does not pin num_predict in its task, so
 // a client cannot avoid the output reserve by omitting or changing "task".
@@ -106,7 +111,17 @@ func loadGatewayConfig(path string) (*Config, error) {
 	if len(cfg.Models) == 0 {
 		return nil, errors.New("config: no models defined")
 	}
+	applyConfigDefaults(&cfg)
 	return &cfg, nil
+}
+
+// applyConfigDefaults fills safety-critical values that must never silently be
+// zero. Operators can still raise the reserve; a missing or invalid value
+// falls back to the safe default instead of disabling the output cap.
+func applyConfigDefaults(cfg *Config) {
+	if cfg.Billing.DefaultOutputReserveTokens <= 0 {
+		cfg.Billing.DefaultOutputReserveTokens = defaultOutputReserveTokens
+	}
 }
 
 // providerAPIKey resolves a provider's credential from its env var name.

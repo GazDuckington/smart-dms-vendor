@@ -420,6 +420,16 @@ func TestTenantProofCannotPoisonAdminCreditKey(t *testing.T) {
 	if events[0].Status != billingStatusPending || events[1].Status != billingStatusCredited {
 		t.Fatalf("billing events = %+v, want pending then credited", events)
 	}
+
+	// Approving the stale pending row must not credit the same payment twice.
+	approve := doJSON(t, r, "POST",
+		"/api/admin/billing-events/"+strconv.Itoa(int(events[0].ID))+"/approve", a.adminKey, nil)
+	if approve.Code != http.StatusConflict {
+		t.Fatalf("stale approval = %d, want 409 (body=%s)", approve.Code, approve.Body.String())
+	}
+	if got := a.tenantBalanceByID(tenant.ID); got != 10_002_000 {
+		t.Fatalf("balance after stale approval = %d, want 10002000", got)
+	}
 }
 
 func TestOfficeEditTaskPinsModelAndJSONMode(t *testing.T) {
