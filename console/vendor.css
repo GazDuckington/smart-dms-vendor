@@ -22,8 +22,8 @@ input,select,textarea,button{font:inherit;color:var(--text)}
 input,select,textarea{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px 10px;width:100%}
 textarea{resize:vertical;min-height:80px}
 button.act{background:var(--accent);color:#082f49;border:none;border-radius:8px;padding:8px 12px;cursor:pointer;font-weight:600}
-button.ghost{background:transparent;border:1px solid var(--line);border-radius:8px;padding:6px 10px;cursor:pointer}
-button.ghost:hover{border-color:var(--accent)}
+button.ghost,a.ghost{background:transparent;border:1px solid var(--line);border-radius:8px;padding:6px 10px;cursor:pointer;text-decoration:none;color:var(--text)}
+button.ghost:hover,a.ghost:hover{border-color:var(--accent)}
 button.danger{background:transparent;border:1px solid var(--bad);color:var(--bad);border-radius:8px;padding:6px 10px;cursor:pointer}
 .form-row{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px;margin-bottom:8px;align-items:center}
 .badge{display:inline-block;background:var(--panel2);border:1px solid var(--line);border-radius:999px;padding:2px 8px;font-size:12px;color:var(--muted)}

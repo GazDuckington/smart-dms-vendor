@@ -1784,6 +1784,7 @@ func (a *app) routes() http.Handler {
 	})
 	mux.Handle("GET /vendor.css", static)
 	mux.Handle("GET /vendor.js", static)
+	mux.Handle("GET /billing-docs.html", static)
 	// Superadmin console (embedded UI, same-origin).
 	mux.HandleFunc("GET /{$}", serveConsole)
 	mux.HandleFunc("GET /console", serveConsole)

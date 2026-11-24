@@ -1,0 +1,252 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AI Gateway — Billing Documentation / Dokumentasi Penagihan</title>
+  <link rel="stylesheet" href="vendor.css">
+  <style>
+    .doc{max-width:980px}
+    .doc h2{margin:28px 0 10px;font-size:18px;text-transform:none;letter-spacing:0;color:var(--accent)}
+    .doc h3{margin:18px 0 8px;font-size:14px;color:var(--text)}
+    .doc p,.doc li{max-width:78ch}
+    .doc code{background:var(--panel2);border:1px solid var(--line);border-radius:4px;padding:1px 5px;font-size:12px}
+    .doc pre{background:#0b1220;border:1px solid var(--line);border-radius:8px;padding:12px;overflow-x:auto;font-size:12px;line-height:1.5}
+    .doc pre code{background:none;border:0;padding:0}
+    .doc table{margin:10px 0 16px}
+    .doc .lead{color:var(--muted)}
+    .langs{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
+    .langs a{color:var(--accent);text-decoration:none;border-bottom:1px dotted var(--accent)}
+    .note{border-left:3px solid var(--accent);padding-left:12px;color:var(--muted)}
+    .warn{border-left:3px solid var(--bad);padding-left:12px;color:var(--muted)}
+    .anchor{scroll-margin-top:70px}
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>AI Gateway · Billing Documentation</h1>
+      <div class="sub">Operator reference — English &amp; Bahasa Indonesia</div>
+      <nav class="langs">
+        <a href="#en">English</a>
+        <a href="#id">Bahasa Indonesia</a>
+        <a href="/">← Console / Konsol</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="doc">
+    <!-- ============================ ENGLISH ============================ -->
+    <section id="en" class="anchor" lang="en">
+      <h2>English</h2>
+      <p class="lead">This page is for the <strong>vendor superadmin</strong> operating the AI gateway. Tenant administrators see a shorter guide in <strong>Smart DMS → Settings → Billing</strong>. Do not share <code>GATEWAY_ADMIN_KEY</code> with tenants.</p>
+
+      <h3>1. Money model</h3>
+      <ul>
+        <li>All amounts are <strong>micro-USD</strong>: <code>1,000,000 = $1.00</code>.</li>
+        <li>Each model has <code>price_per_1m_input_micro</code> and <code>price_per_1m_output_micro</code>. Cost = <code>(input × priceIn + output × priceOut) / 1,000,000</code>, rounded up to at least <code>1</code> micro for a non-free call.</li>
+        <li>A tenant has a prepaid <code>balance_micro</code> plus a subscription with monthly input/output token allotments. <code>0</code> means unlimited.</li>
+        <li>Price-<code>0</code> models are recorded in usage but do not reduce the balance. A zero balance is still a hard stop for every call.</li>
+      </ul>
+
+      <h3>2. What happens on every request</h3>
+      <ol>
+        <li>The tenant calls <code>/v1/chat/completions</code> or <code>/v1/embeddings</code> with its tenant API key.</li>
+        <li>The gateway resolves the model price and vendor-owned prompt template. It estimates input tokens from the <em>final injected prompt</em>, not from the raw request.</li>
+        <li>For chat, the gateway reserves <code>billing.default_output_reserve_tokens</code> output tokens (default <code>4096</code>) unless the task pins a smaller <code>num_predict</code>. The same value caps the provider's output, so changing the <code>task</code> field cannot disable the reserve.</li>
+        <li>It checks <strong>available balance = DB balance − in-flight reservations</strong>. If the estimated worst-case cost does not fit, the call is rejected with <code>402</code> before provider compute. Concurrent calls cannot spend the same credit twice. Exceeding the monthly input allotment returns <code>429</code>; the output allotment is soft/log-only.</li>
+        <li>On success, <code>meter()</code> releases the hold and debits the <strong>actual</strong> token cost. If actual usage exceeds what was available, the response is still delivered but the usage row is marked <code>insufficient</code> and recorded for reconciliation.</li>
+      </ol>
+
+      <h3>3. What is logged</h3>
+      <table>
+        <thead><tr><th>Record</th><th>Where</th><th>Meaning</th></tr></thead>
+        <tbody>
+          <tr><td><code>usage_records.cost_micro</code></td><td><code>GET /api/admin/tenants/{id}/usage-by-model</code>, console → Invoices</td><td>Money actually debited. <code>0</code> when the charge was insufficient.</td></tr>
+          <tr><td><code>usage_records.attempted_cost_micro</code></td><td>same views</td><td>What the tokens would have cost. Diff against <code>cost_micro</code> to see unpaid provider spend.</td></tr>
+          <tr><td><code>usage_records.charge_status</code></td><td>same views</td><td><code>paid</code> or <code>insufficient</code>.</td></tr>
+          <tr><td><code>usage_records.unpaid_calls</code></td><td><code>GET /api/tenant</code>, admin tenant views</td><td>Count of calls delivered but not fully covered by balance this UTC month.</td></tr>
+          <tr><td><code>billing_events</code></td><td><code>GET /api/admin/billing-events</code>, console → Invoices → Billing events</td><td>Top-ups and payment proofs with <code>status</code> = <code>pending</code> or <code>credited</code>, plus invoice/transaction refs and proof URL.</td></tr>
+          <tr><td>Server logs</td><td>gateway stdout</td><td><code>[tenant-status]</code> for submitted proofs, <code>[payment-proof]</code> for trusted credits, <code>[topup]</code> for credit failures.</td></tr>
+        </tbody>
+      </table>
+      <p class="note">Usage windows are the current UTC calendar month. Historical rows created before migration <code>000004</code> were backfilled with <code>attempted_cost_micro = cost_micro</code>.</p>
+
+      <h3>4. How a tenant sends an invoice / payment proof</h3>
+      <p>A tenant never credits its own balance. From <strong>Settings → Billing</strong> it submits an invoice reference, transaction ID, amount and optional proof URL to <code>POST /v1/tenant-status</code> using the tenant key:</p>
+      <pre><code>curl -X POST http://localhost:8091/v1/tenant-status \
+  -H "X-API-Key: $TENANT_KEY" -H 'Content-Type: application/json' \
+  -d '{
+    "status": "paid",
+    "invoice_ref": "INV-2026-001",
+    "transaction_id": "TX-2026-001",
+    "amount_micro": 1000000,
+    "proof_url": "https://pay.example/receipts/INV-2026-001",
+    "idempotency_key": "INV-2026-001"
+  }'</code></pre>
+      <p>Response: <code>{"ack":"received","invoice_ref":"INV-2026-001","status":"pending"}</code>. <code>duplicate</code> means the same key/ref was already submitted; <code>ignored</code> means no amount was supplied (ack-only).</p>
+      <ol>
+        <li>The gateway stores a <code>pending</code> event in namespace <code>pending:&lt;tenant&gt;:&lt;ref&gt;</code>.</li>
+        <li>You review it under <strong>Invoices → Billing events</strong> and click <strong>Approve</strong>.</li>
+        <li>Approval credits once, writes <code>credited_at</code>, and returns <code>409</code> if another credited event for the same tenant already used that <code>transaction_id</code> or <code>invoice_ref</code>.</li>
+      </ol>
+      <p class="warn"><code>proof_url</code> is recorded for human review; the gateway does not fetch or verify it. Always check the payment with your processor before approving.</p>
+
+      <h3>5. Other ways to credit a tenant</h3>
+      <p><strong>Console:</strong> Tenants → <em>Top up</em>. The browser generates a UUID idempotency key, so a retry cannot double-credit.</p>
+      <p><strong>Admin API top-up:</strong></p>
+      <pre><code>curl -X POST http://localhost:8091/api/admin/tenants/1/topup \
+  -H "X-API-Key: $GATEWAY_ADMIN_KEY" -H 'Content-Type: application/json' \
+  -d '{"amount_micro":1000000,"idempotency_key":"PAY-2026-11-001"}'</code></pre>
+      <p><strong>Trusted payment notification (immediate credit):</strong></p>
+      <pre><code>curl -X POST http://localhost:8091/api/admin/payment-proof \
+  -H "X-API-Key: $GATEWAY_ADMIN_KEY" -H 'Content-Type: application/json' \
+  -d '{
+    "tenant_key": "TENANT_KEY_HERE",
+    "invoice_ref": "INV-2026-001",
+    "transaction_id": "TX-2026-001",
+    "amount_micro": 1000000,
+    "idempotency_key": "PAY-2026-11-001"
+  }'</code></pre>
+      <p>This endpoint requires <code>GATEWAY_ADMIN_KEY</code>. Never forward a tenant-controlled request body to it. Tenant proofs and trusted credits use separate namespaces: <code>pending:&lt;tenant&gt;:&lt;ref&gt;</code> vs <code>credit:&lt;tenant&gt;:&lt;ref&gt;</code>.</p>
+
+      <h3>6. Idempotency rules</h3>
+      <ul>
+        <li>Key priority: <code>idempotency_key</code> → <code>transaction_id</code> → <code>invoice_ref</code>.</li>
+        <li>Top-ups use <code>topup:&lt;tenant&gt;:&lt;key&gt;</code>. Repeating a key returns <code>duplicate</code> and does not change the balance.</li>
+        <li>Use a stable, unique reference per payment (invoice number or processor transaction ID). Do not reuse one reference for two different payments.</li>
+        <li>Approval also checks credited events by invoice/transaction reference, so a stale pending row cannot credit the same payment twice.</li>
+      </ul>
+
+      <h3>7. API quick reference</h3>
+      <table>
+        <thead><tr><th>Endpoint</th><th>Key</th><th>Purpose</th></tr></thead>
+        <tbody>
+          <tr><td><code>GET /api/tenant</code></td><td>tenant</td><td>Balance, subscription, current-month usage incl. <code>attempted_cost_micro</code> and <code>unpaid_calls</code>.</td></tr>
+          <tr><td><code>GET /v1/models</code></td><td>tenant</td><td>Model catalog with per-1M token prices.</td></tr>
+          <tr><td><code>POST /v1/tenant-status</code></td><td>tenant</td><td>Submit a payment proof. Pending only; never credits.</td></tr>
+          <tr><td><code>GET /api/admin/tenants</code></td><td>admin</td><td>Tenants with balance, subscription and usage.</td></tr>
+          <tr><td><code>GET /api/admin/tenants/{id}/usage-by-model</code></td><td>admin</td><td>Per-model cost, attempted cost, unpaid calls, call count.</td></tr>
+          <tr><td><code>POST /api/admin/tenants/{id}/topup</code></td><td>admin</td><td>Idempotent manual credit.</td></tr>
+          <tr><td><code>POST /api/admin/payment-proof</code></td><td>admin</td><td>Trusted immediate credit.</td></tr>
+          <tr><td><code>GET /api/admin/billing-events</code></td><td>admin</td><td>Latest 200 top-ups and proofs.</td></tr>
+          <tr><td><code>POST /api/admin/billing-events/{id}/approve</code></td><td>admin</td><td>Approve one pending proof exactly once.</td></tr>
+        </tbody>
+      </table>
+
+      <h3>8. Current limitations</h3>
+      <ul>
+        <li><strong>No real PDF invoices yet.</strong> <code>/api/admin/invoices</code> and <code>/v1/invoice/{ref}</code> return placeholder JSON; use browser Print-to-PDF if needed.</li>
+        <li>Reservations are process-local and estimate-based. Multiple gateway replicas would not share in-flight holds, and unusually expensive inputs can settle as <code>insufficient</code> after delivery.</li>
+        <li>This console stores the admin key in browser storage. Prefer a dedicated admin browser/profile and lock it when finished.</li>
+      </ul>
+    </section>
+
+    <!-- ========================== BAHASA INDONESIA ========================== -->
+    <section id="id" class="anchor" lang="id">
+      <h2>Bahasa Indonesia</h2>
+      <p class="lead">Halaman ini untuk <strong>superadmin vendor</strong> yang mengoperasikan AI gateway. Administrator tenant melihat panduan yang lebih singkat di <strong>Smart DMS → Pengaturan → Penagihan</strong>. Jangan bagikan <code>GATEWAY_ADMIN_KEY</code> kepada tenant.</p>
+
+      <h3>1. Model uang</h3>
+      <ul>
+        <li>Semua nominal dalam <strong>mikro-USD</strong>: <code>1.000.000 = $1,00</code>.</li>
+        <li>Setiap model memiliki <code>price_per_1m_input_micro</code> dan <code>price_per_1m_output_micro</code>. Biaya = <code>(input × priceIn + output × priceOut) / 1.000.000</code>, minimal <code>1</code> mikro untuk panggilan berbayar.</li>
+        <li>Setiap tenant memiliki <code>balance_micro</code> prabayar dan langganan dengan kuota token input/output bulanan. <code>0</code> berarti tidak terbatas.</li>
+        <li>Model dengan harga <code>0</code> tetap dicatat, tetapi tidak mengurangi saldo. Saldo nol tetap menghentikan semua panggilan.</li>
+      </ul>
+
+      <h3>2. Apa yang terjadi pada setiap permintaan</h3>
+      <ol>
+        <li>Tenant memanggil <code>/v1/chat/completions</code> atau <code>/v1/embeddings</code> dengan API key tenant.</li>
+        <li>Gateway menentukan harga model dan template prompt milik vendor. Token input diperkirakan dari <em>prompt akhir yang sudah disuntikkan</em>, bukan dari permintaan mentah.</li>
+        <li>Untuk chat, gateway menyisihkan <code>billing.default_output_reserve_tokens</code> token output (bawaan <code>4096</code>) kecuali task menetapkan <code>num_predict</code> lebih kecil. Nilai yang sama membatasi output provider, sehingga mengubah kolom <code>task</code> tidak bisa menonaktifkan cadangan ini.</li>
+        <li>Gateway memeriksa <strong>saldo tersedia = saldo DB − cadangan permintaan berjalan</strong>. Jika perkiraan biaya terburuk tidak cukup, permintaan ditolak dengan <code>402</code> sebelum memanggil provider. Permintaan bersamaan tidak bisa memakai kredit yang sama dua kali. Kuota input bulanan terlampaui menghasilkan <code>429</code>; kuota output hanya dicatat.</li>
+        <li>Jika berhasil, <code>meter()</code> melepas cadangan dan memotong biaya <strong>aktual</strong>. Jika pemakaian aktual melebihi saldo, jawaban tetap dikirim, tetapi baris pemakaian ditandai <code>insufficient</code> untuk rekonsiliasi.</li>
+      </ol>
+
+      <h3>3. Apa yang dicatat</h3>
+      <table>
+        <thead><tr><th>Catatan</th><th>Lokasi</th><th>Arti</th></tr></thead>
+        <tbody>
+          <tr><td><code>usage_records.cost_micro</code></td><td><code>GET /api/admin/tenants/{id}/usage-by-model</code>, konsol → Invoices</td><td>Uang yang benar-benar dipotong. <code>0</code> jika tidak cukup.</td></tr>
+          <tr><td><code>usage_records.attempted_cost_micro</code></td><td>tampilan yang sama</td><td>Biaya yang seharusnya dibayar. Bandingkan dengan <code>cost_micro</code> untuk melihat biaya provider yang belum terbayar.</td></tr>
+          <tr><td><code>usage_records.charge_status</code></td><td>tampilan yang sama</td><td><code>paid</code> atau <code>insufficient</code>.</td></tr>
+          <tr><td><code>usage_records.unpaid_calls</code></td><td><code>GET /api/tenant</code>, tampilan admin</td><td>Jumlah panggilan yang dikirim tetapi tidak sepenuhnya tertutup saldo pada bulan UTC ini.</td></tr>
+          <tr><td><code>billing_events</code></td><td><code>GET /api/admin/billing-events</code>, konsol → Invoices → Billing events</td><td>Top-up dan bukti pembayaran dengan status <code>pending</code> atau <code>credited</code>, serta referensi invoice/transaksi dan URL bukti.</td></tr>
+          <tr><td>Log server</td><td>stdout gateway</td><td><code>[tenant-status]</code> untuk bukti masuk, <code>[payment-proof]</code> untuk kredit tepercaya, <code>[topup]</code> untuk kegagalan kredit.</td></tr>
+        </tbody>
+      </table>
+      <p class="note">Periode pemakaian adalah bulan kalender UTC berjalan. Baris lama sebelum migrasi <code>000004</code> sudah diisi ulang dengan <code>attempted_cost_micro = cost_micro</code>.</p>
+
+      <h3>4. Cara tenant mengirim invoice / bukti pembayaran</h3>
+      <p>Tenant tidak pernah bisa menambah saldonya sendiri. Dari <strong>Pengaturan → Penagihan</strong>, tenant mengirim nomor invoice, ID transaksi, nominal, dan URL bukti opsional ke <code>POST /v1/tenant-status</code> dengan API key tenant:</p>
+      <pre><code>curl -X POST http://localhost:8091/v1/tenant-status \
+  -H "X-API-Key: $TENANT_KEY" -H 'Content-Type: application/json' \
+  -d '{
+    "status": "paid",
+    "invoice_ref": "INV-2026-001",
+    "transaction_id": "TX-2026-001",
+    "amount_micro": 1000000,
+    "proof_url": "https://pay.example/receipts/INV-2026-001",
+    "idempotency_key": "INV-2026-001"
+  }'</code></pre>
+      <p>Respons: <code>{"ack":"received","invoice_ref":"INV-2026-001","status":"pending"}</code>. <code>duplicate</code> berarti kunci/referensi sama sudah dikirim; <code>ignored</code> berarti tidak ada nominal (hanya acknowledgment).</p>
+      <ol>
+        <li>Gateway menyimpan event <code>pending</code> di namespace <code>pending:&lt;tenant&gt;:&lt;ref&gt;</code>.</li>
+        <li>Anda meninjaunya di <strong>Invoices → Billing events</strong> dan menekan <strong>Approve</strong>.</li>
+        <li>Persetujuan menambah saldo sekali, menulis <code>credited_at</code>, dan mengembalikan <code>409</code> jika event <code>credited</code> lain untuk tenant yang sama sudah memakai <code>transaction_id</code> atau <code>invoice_ref</code> yang sama.</li>
+      </ol>
+      <p class="warn"><code>proof_url</code> hanya disimpan untuk pemeriksaan manusia; gateway tidak mengunduh atau memverifikasinya. Selalu cek pembayaran ke processor sebelum menyetujui.</p>
+
+      <h3>5. Cara lain menambah saldo tenant</h3>
+      <p><strong>Konsol:</strong> Tenants → <em>Top up</em>. Browser membuat kunci idempotensi UUID, sehingga pengulangan tidak menambah saldo dua kali.</p>
+      <p><strong>API admin top-up:</strong></p>
+      <pre><code>curl -X POST http://localhost:8091/api/admin/tenants/1/topup \
+  -H "X-API-Key: $GATEWAY_ADMIN_KEY" -H 'Content-Type: application/json' \
+  -d '{"amount_micro":1000000,"idempotency_key":"PAY-2026-11-001"}'</code></pre>
+      <p><strong>Notifikasi pembayaran tepercaya (kredit langsung):</strong></p>
+      <pre><code>curl -X POST http://localhost:8091/api/admin/payment-proof \
+  -H "X-API-Key: $GATEWAY_ADMIN_KEY" -H 'Content-Type: application/json' \
+  -d '{
+    "tenant_key": "TENANT_KEY_HERE",
+    "invoice_ref": "INV-2026-001",
+    "transaction_id": "TX-2026-001",
+    "amount_micro": 1000000,
+    "idempotency_key": "PAY-2026-11-001"
+  }'</code></pre>
+      <p>Endpoint ini hanya boleh dipanggil dengan <code>GATEWAY_ADMIN_KEY</code>. Jangan pernah meneruskan body permintaan tenant ke endpoint ini. Bukti tenant dan kredit tepercaya memakai namespace terpisah: <code>pending:&lt;tenant&gt;:&lt;ref&gt;</code> dan <code>credit:&lt;tenant&gt;:&lt;ref&gt;</code>.</p>
+
+      <h3>6. Aturan idempotensi</h3>
+      <ul>
+        <li>Urutan kunci: <code>idempotency_key</code> → <code>transaction_id</code> → <code>invoice_ref</code>.</li>
+        <li>Top-up memakai <code>topup:&lt;tenant&gt;:&lt;key&gt;</code>. Mengulang kunci mengembalikan <code>duplicate</code> dan tidak mengubah saldo.</li>
+        <li>Gunakan referensi yang stabil dan unik untuk setiap pembayaran (nomor invoice atau ID transaksi processor). Jangan pakai satu referensi untuk dua pembayaran berbeda.</li>
+        <li>Persetujuan juga memeriksa event yang sudah <code>credited</code> berdasarkan referensi invoice/transaksi, sehingga baris <code>pending</code> yang usang tidak bisa mengkredit pembayaran yang sama dua kali.</li>
+      </ul>
+
+      <h3>7. Ringkasan API</h3>
+      <table>
+        <thead><tr><th>Endpoint</th><th>Key</th><th>Fungsi</th></tr></thead>
+        <tbody>
+          <tr><td><code>GET /api/tenant</code></td><td>tenant</td><td>Saldo, langganan, pemakaian bulan ini termasuk <code>attempted_cost_micro</code> dan <code>unpaid_calls</code>.</td></tr>
+          <tr><td><code>GET /v1/models</code></td><td>tenant</td><td>Daftar model dan harga per 1 juta token.</td></tr>
+          <tr><td><code>POST /v1/tenant-status</code></td><td>tenant</td><td>Kirim bukti pembayaran. Hanya pending; tidak pernah menambah saldo.</td></tr>
+          <tr><td><code>GET /api/admin/tenants</code></td><td>admin</td><td>Tenant beserta saldo, langganan, dan pemakaian.</td></tr>
+          <tr><td><code>GET /api/admin/tenants/{id}/usage-by-model</code></td><td>admin</td><td>Biaya per model, biaya percobaan, panggilan belum terbayar, jumlah panggilan.</td></tr>
+          <tr><td><code>POST /api/admin/tenants/{id}/topup</code></td><td>admin</td><td>Kredit manual yang idempoten.</td></tr>
+          <tr><td><code>POST /api/admin/payment-proof</code></td><td>admin</td><td>Kredit tepercaya langsung.</td></tr>
+          <tr><td><code>GET /api/admin/billing-events</code></td><td>admin</td><td>200 top-up dan bukti terbaru.</td></tr>
+          <tr><td><code>POST /api/admin/billing-events/{id}/approve</code></td><td>admin</td><td>Setujui satu bukti pending tepat sekali.</td></tr>
+        </tbody>
+      </table>
+
+      <h3>8. Keterbatasan saat ini</h3>
+      <ul>
+        <li><strong>Belum ada invoice PDF sungguhan.</strong> <code>/api/admin/invoices</code> dan <code>/v1/invoice/{ref}</code> hanya mengembalikan JSON contoh; gunakan Print-to-PDF dari browser jika perlu.</li>
+        <li>Cadangan saldo bersifat lokal per proses dan berbasis perkiraan. Beberapa replika gateway tidak berbagi cadangan, dan input yang sangat mahal bisa tercatat sebagai <code>insufficient</code> setelah jawaban dikirim.</li>
+        <li>Konsol ini menyimpan admin key di penyimpanan browser. Gunakan browser/profil admin khusus dan kunci setelah selesai.</li>
+      </ul>
+    </section>
+  </main>
+</body>
+</html>
