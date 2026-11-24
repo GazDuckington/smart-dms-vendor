@@ -28,6 +28,10 @@ services:
       - GATEWAY_CONFIG_PATH=/app/gateway-config.yaml
       - GATEWAY_ADMIN_KEY=${GATEWAY_ADMIN_KEY:?set GATEWAY_ADMIN_KEY in .env}
       - GATEWAY_DEFAULT_TENANT_BALANCE_MICRO=${GATEWAY_DEFAULT_TENANT_BALANCE_MICRO:-10000000}
+      # Fixed rate used only by manual IDR invoices when the create request does
+      # not supply its own rate. config.yaml is the in-repo default; this env
+      # var lets an operator change it without editing the mounted config.
+      - GATEWAY_IDR_PER_USD=${GATEWAY_IDR_PER_USD:-}
       # Browser CORS is derived from the tenants table: every ENABLED tenant's
       # allowed_origins is merged at runtime (manage it in the console at
       # /api/admin/tenants/{id}/cors-origins). There is no separate global

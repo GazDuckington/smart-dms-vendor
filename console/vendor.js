@@ -69,11 +69,24 @@
     if(name==="cors") loadActiveOrigins();
   };
 
-  const fmtAmount = (n, cur) => (cur || "USD") + " " + ((n || 0) / 1e6).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const fmtAmount = (n, cur) => (cur || "IDR") + " " + ((n || 0) / 1e6).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   const invoiceStatusBadge = (s) => s === "paid"
     ? '<span class="badge on">paid</span>'
     : s === "void" ? '<span class="badge off">void</span>'
     : '<span class="badge">' + escapeHtml(s || "draft") + "</span>";
+
+  window.syncCurrencyLabels = function(){
+    const cur = $("iCurrency") ? $("iCurrency").value : "IDR";
+    const isIDR = cur === "IDR";
+    if($("iAmountLabel")) $("iAmountLabel").textContent = "Amount (micro-" + cur + ")";
+    if($("iLinesLabel")) $("iLinesLabel").textContent = "Lines — description|quantity|unit amount (micro-" + cur + "), one per line";
+    if($("iAmount")) $("iAmount").placeholder = isIDR ? "400000000000" : "25000000";
+    if($("iLines")) $("iLines").placeholder = isIDR ? "AI usage|1|400000000000" : "AI usage|1|25000000";
+    if($("iRate")) $("iRate").disabled = !isIDR;
+    if($("iCurrencyHint")) $("iCurrencyHint").textContent = isIDR
+      ? "IDR is converted to the gateway's USD prepaid ledger at this fixed rate; the rate is frozen on the invoice."
+      : "USD credits the gateway ledger 1:1.";
+  };
 
   function parseInvoiceLines(text){
     return String(text || "").split("\n").map(s=>s.trim()).filter(Boolean).map((line, i)=>{
@@ -93,11 +106,12 @@
       $("manualInvoiceRows").innerHTML = rows.length
         ? rows.map(inv=>{
             const ref = escapeHtml(inv.ref);
-            return '<tr><td><code>'+ref+'</code></td><td>'+escapeHtml(inv.tenant_name||names.get(inv.tenant_id)||("Tenant "+inv.tenant_id))+'</td><td>'+escapeHtml((inv.period_start||"")+(inv.period_end?" → "+inv.period_end:""))+'</td><td>'+escapeHtml(fmtAmount(inv.amount_micro, inv.currency))+'</td><td>'+invoiceStatusBadge(inv.status)+'</td><td>'+(inv.billing_event_id?'<code>#'+escapeHtml(inv.billing_event_id)+'</code>':'<span class="muted">—</span>')+'</td><td class="right"><button class="ghost" data-act="invprint" data-ref="'+ref+'">Print</button> '+(inv.status==="draft"?'<button class="ghost" data-act="invsend" data-ref="'+ref+'">Send</button>':'')+(inv.status==="draft"||inv.status==="sent"?' <button class="act" data-act="invpaid" data-ref="'+ref+'">Mark paid</button> <button class="danger" data-act="invvoid" data-ref="'+ref+'">Void</button>':'')+'</td></tr>';
+            const credit = inv.credit_amount_micro != null ? inv.credit_amount_micro : inv.amount_micro;
+            return '<tr><td><code>'+ref+'</code></td><td>'+escapeHtml(inv.tenant_name||names.get(inv.tenant_id)||("Tenant "+inv.tenant_id))+'</td><td>'+escapeHtml((inv.period_start||"")+(inv.period_end?" → "+inv.period_end:""))+'</td><td>'+escapeHtml(fmtAmount(inv.amount_micro, inv.currency))+'</td><td>'+escapeHtml(fmtMicro(credit))+'</td><td>'+invoiceStatusBadge(inv.status)+'</td><td>'+(inv.billing_event_id?'<code>#'+escapeHtml(inv.billing_event_id)+'</code>':'<span class="muted">—</span>')+'</td><td class="right"><button class="ghost" data-act="invprint" data-ref="'+ref+'">Print</button> '+(inv.status==="draft"?'<button class="ghost" data-act="invsend" data-ref="'+ref+'">Send</button>':'')+(inv.status==="draft"||inv.status==="sent"?' <button class="act" data-act="invpaid" data-ref="'+ref+'">Mark paid</button> <button class="danger" data-act="invvoid" data-ref="'+ref+'">Void</button>':'')+'</td></tr>';
           }).join("")
-        : '<tr><td colspan="7" class="muted">No manual invoices yet.</td></tr>';
+        : '<tr><td colspan="8" class="muted">No manual invoices yet.</td></tr>';
     }catch(e){
-      $("manualInvoiceRows").innerHTML = '<tr><td colspan="7" class="muted">Error: '+escapeHtml(e.message)+'</td></tr>';
+      $("manualInvoiceRows").innerHTML = '<tr><td colspan="8" class="muted">Error: '+escapeHtml(e.message)+'</td></tr>';
     }
   }
 
@@ -112,11 +126,17 @@
       }
       const lines = parseInvoiceLines($("iLines").value);
       const amountRaw = $("iAmount").value.trim();
+      const currency = $("iCurrency").value.trim() || "IDR";
       const body = {
-        ref, tenant_id: tenantId, currency: $("iCurrency").value.trim() || "USD",
+        ref, tenant_id: tenantId, currency,
         period_start: $("iPeriodStart").value, period_end: $("iPeriodEnd").value,
         due_date: $("iDueDate").value, note: $("iNote").value.trim()
       };
+      if(currency === "IDR"){
+        const rate = parseInt($("iRate").value, 10);
+        if(!(rate > 0)) throw new Error("IDR per USD must be positive.");
+        body.exchange_rate = rate;
+      }
       if(amountRaw) body.amount_micro = parseInt(amountRaw, 10);
       if(lines.length) body.lines = lines;
       await api("/api/admin/invoices", "POST", body);
@@ -132,7 +152,7 @@
     win.document.close();
     try{
       const inv = await api("/api/admin/invoices/"+encodeURIComponent(ref));
-      const cur = inv.currency || "USD";
+      const cur = inv.currency || "IDR";
       const lines = (inv.lines && inv.lines.length ? inv.lines : [{description:"Billing adjustment", quantity:1, unit_amount_micro:inv.amount_micro, amount_micro:inv.amount_micro}])
         .map(l=>'<tr><td>'+escapeHtml(l.description)+'</td><td style="text-align:right">'+escapeHtml(l.quantity)+'</td><td style="text-align:right">'+escapeHtml(fmtAmount(l.unit_amount_micro,cur))+'</td><td style="text-align:right">'+escapeHtml(fmtAmount(l.amount_micro,cur))+'</td></tr>').join("");
       const html = '<!doctype html><html><head><meta charset="utf-8"><title>Invoice '+escapeHtml(inv.ref)+'</title>'+
@@ -149,6 +169,8 @@
         'Due date: '+escapeHtml(inv.due_date||"—")+'</p>'+
         '<table><thead><tr><th>Description</th><th style="text-align:right">Qty</th><th style="text-align:right">Unit</th><th style="text-align:right">Amount</th></tr></thead><tbody>'+lines+'</tbody>'+
         '<tfoot><tr class="total"><td colspan="3">Total</td><td style="text-align:right">'+escapeHtml(fmtAmount(inv.amount_micro,cur))+'</td></tr></tfoot></table>'+
+        (inv.currency==="IDR"?'<p class="muted">Prepaid credit: '+escapeHtml(fmtMicro(inv.credit_amount_micro||0))+
+          ' at '+escapeHtml((inv.exchange_rate||0).toLocaleString("en-US"))+' IDR per USD, frozen when this invoice was created.</p>':'')+
         (inv.note?'<p class="note"><strong>Note</strong><br>'+escapeHtml(inv.note)+'</p>':'')+
         '<p class="muted">Paid invoices add prepaid balance through the gateway billing ledger. Keep this reference for reconciliation.</p></body></html>';
       win.document.open(); win.document.write(html); win.document.close();
@@ -186,6 +208,7 @@
       const list = td.data||[];
       const sel = $("iTenant");
       if(sel) sel.innerHTML = list.map(t=>'<option value="'+escapeHtml(t.id)+'">'+escapeHtml(t.name||("Tenant "+t.id))+'</option>').join("");
+      window.syncCurrencyLabels();
       const perTenant = await Promise.all(list.map(async (t)=>{
         try{
           const d = await api("/api/admin/tenants/"+t.id+"/usage-by-model");
@@ -211,7 +234,7 @@
     }catch(e){
       $("invoiceRows").innerHTML = '<tr><td colspan="8" class="muted">Error: '+escapeHtml(e.message)+'</td></tr>';
       $("billingEventRows").innerHTML = '<tr><td colspan="7" class="muted">Error: '+escapeHtml(e.message)+'</td></tr>';
-      $("manualInvoiceRows").innerHTML = '<tr><td colspan="7" class="muted">Error: '+escapeHtml(e.message)+'</td></tr>';
+      $("manualInvoiceRows").innerHTML = '<tr><td colspan="8" class="muted">Error: '+escapeHtml(e.message)+'</td></tr>';
     }
   }
   window.loadInvoices = loadInvoices;

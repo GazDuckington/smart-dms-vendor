@@ -69,11 +69,19 @@ func (t PromptTemplate) editPhrase() string {
 // default the output reserve would silently fail open.
 const defaultOutputReserveTokens = 4096
 
+// defaultIDRPerUSD is the fallback manual-invoice conversion rate: 1 USD =
+// Rp16,000. It is a stable operator-controlled rate, not a live FX quote; set
+// billing.idr_per_usd in config.yaml or GATEWAY_IDR_PER_USD in the environment
+// to change it. The rate used is frozen on each invoice at creation time.
+const defaultIDRPerUSD int64 = 16000
+
 // BillingConfig controls the pre-flight spend guard. DefaultOutputReserveTokens
 // is applied to every chat call that does not pin num_predict in its task, so
 // a client cannot avoid the output reserve by omitting or changing "task".
+// IDRPerUSD converts a manual IDR invoice into the gateway's micro-USD ledger.
 type BillingConfig struct {
-	DefaultOutputReserveTokens int `yaml:"default_output_reserve_tokens"`
+	DefaultOutputReserveTokens int   `yaml:"default_output_reserve_tokens"`
+	IDRPerUSD                  int64 `yaml:"idr_per_usd"`
 }
 
 // Config is the operator-owned gateway configuration (mounted read-only).
@@ -121,6 +129,9 @@ func loadGatewayConfig(path string) (*Config, error) {
 func applyConfigDefaults(cfg *Config) {
 	if cfg.Billing.DefaultOutputReserveTokens <= 0 {
 		cfg.Billing.DefaultOutputReserveTokens = defaultOutputReserveTokens
+	}
+	if cfg.Billing.IDRPerUSD <= 0 {
+		cfg.Billing.IDRPerUSD = defaultIDRPerUSD
 	}
 }
 

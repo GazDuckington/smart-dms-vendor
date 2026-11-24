@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -41,7 +42,7 @@ func testApp(t *testing.T, models []ModelConfig) (*app, *Tenant) {
 	cfg := &Config{Providers: map[string]ProviderConfig{}, Models: models, Prompts: map[string]PromptTemplate{
 		"rag_chat": {System: "You are Smart DMS."},
 	}}
-	return &app{db: db, cfg: cfg, adminKey: "admin-key"}, &tenant
+	return &app{db: db, cfg: cfg, adminKey: "admin-key", idrPerUSD: defaultIDRPerUSD}, &tenant
 }
 
 func doJSON(t *testing.T, h http.Handler, method, path, key string, body any) *httptest.ResponseRecorder {
@@ -436,7 +437,7 @@ func TestManualInvoiceLifecycle(t *testing.T) {
 	a, tenant := testApp(t, nil)
 	r := a.routes()
 	create := map[string]any{
-		"ref": "INV-2026-001", "tenant_id": tenant.ID, "amount_micro": 5000,
+		"ref": "INV-2026-001", "tenant_id": tenant.ID, "currency": "USD", "amount_micro": 5000,
 		"period_start": "2026-11-01", "period_end": "2026-11-30", "due_date": "2026-12-05",
 	}
 
@@ -477,7 +478,7 @@ func TestManualInvoiceLifecycle(t *testing.T) {
 
 	voidRef := "INV-VOIDED"
 	if w := doJSON(t, r, "POST", "/api/admin/invoices", a.adminKey, map[string]any{
-		"ref": voidRef, "tenant_id": tenant.ID, "amount_micro": 9000,
+		"ref": voidRef, "tenant_id": tenant.ID, "currency": "USD", "amount_micro": 9000,
 	}); w.Code != http.StatusCreated {
 		t.Fatalf("create void invoice = %d, body=%s", w.Code, w.Body.String())
 	}
@@ -544,7 +545,7 @@ func TestManualInvoiceCannotDoubleCreditApprovedProof(t *testing.T) {
 	r := a.routes()
 	ref := "INV-SHARED-MANUAL"
 	w := doJSON(t, r, "POST", "/api/admin/invoices", a.adminKey, map[string]any{
-		"ref": ref, "tenant_id": tenant.ID, "amount_micro": 7000,
+		"ref": ref, "tenant_id": tenant.ID, "currency": "USD", "amount_micro": 7000,
 	})
 	if w.Code != http.StatusCreated {
 		t.Fatalf("create invoice = %d, body=%s", w.Code, w.Body.String())
@@ -574,17 +575,17 @@ func TestManualInvoiceLinesValidation(t *testing.T) {
 	a, tenant := testApp(t, nil)
 	r := a.routes()
 	lines := []map[string]any{{"description": "AI usage", "quantity": 2, "unit_amount_micro": 2500}}
-	mismatch := map[string]any{"ref": "INV-LINES-BAD", "tenant_id": tenant.ID, "amount_micro": 6000, "lines": lines}
+	mismatch := map[string]any{"ref": "INV-LINES-BAD", "tenant_id": tenant.ID, "currency": "USD", "amount_micro": 6000, "lines": lines}
 	if w := doJSON(t, r, "POST", "/api/admin/invoices", a.adminKey, mismatch); w.Code != http.StatusBadRequest {
 		t.Fatalf("mismatched lines = %d, want 400 (body=%s)", w.Code, w.Body.String())
 	}
-	overflow := map[string]any{"ref": "INV-LINES-OVERFLOW", "tenant_id": tenant.ID, "lines": []map[string]any{
+	overflow := map[string]any{"ref": "INV-LINES-OVERFLOW", "tenant_id": tenant.ID, "currency": "USD", "lines": []map[string]any{
 		{"description": "Overflow", "quantity": int64(1) << 62, "unit_amount_micro": 8},
 	}}
 	if w := doJSON(t, r, "POST", "/api/admin/invoices", a.adminKey, overflow); w.Code != http.StatusBadRequest {
 		t.Fatalf("overflow lines = %d, want 400 (body=%s)", w.Code, w.Body.String())
 	}
-	good := map[string]any{"ref": "INV-LINES-OK", "tenant_id": tenant.ID, "lines": lines}
+	good := map[string]any{"ref": "INV-LINES-OK", "tenant_id": tenant.ID, "currency": "USD", "lines": lines}
 	w := doJSON(t, r, "POST", "/api/admin/invoices", a.adminKey, good)
 	if w.Code != http.StatusCreated {
 		t.Fatalf("line total = %d, body=%s", w.Code, w.Body.String())
@@ -596,6 +597,93 @@ func TestManualInvoiceLinesValidation(t *testing.T) {
 	}
 	if w := doJSON(t, r, "POST", "/api/admin/invoices", a.adminKey, good); w.Code != http.StatusConflict {
 		t.Fatalf("duplicate ref = %d, want 409", w.Code)
+	}
+}
+
+func TestManualInvoiceIDRAndUSD(t *testing.T) {
+	a, tenant := testApp(t, nil)
+	r := a.routes()
+
+	// Omitted currency defaults to IDR; the current rate is frozen on creation.
+	idrRef := "INV-IDR-DEFAULT"
+	w := doJSON(t, r, "POST", "/api/admin/invoices", a.adminKey, map[string]any{
+		"ref": idrRef, "tenant_id": tenant.ID, "amount_micro": int64(80_000_000_000),
+	})
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create IDR invoice = %d, body=%s", w.Code, w.Body.String())
+	}
+	var idr Invoice
+	if err := json.Unmarshal(w.Body.Bytes(), &idr); err != nil {
+		t.Fatal(err)
+	}
+	if idr.Currency != invoiceCurrencyIDR || idr.AmountMicro != 80_000_000_000 ||
+		idr.ExchangeRate != defaultIDRPerUSD || idr.CreditAmountMicro != 5_000_000 {
+		t.Fatalf("IDR invoice = %+v, want 80B micro-IDR at %d -> 5M micro-USD", idr, defaultIDRPerUSD)
+	}
+
+	paid := doJSON(t, r, "POST", "/api/admin/invoices/"+idrRef+"/mark-paid", a.adminKey, nil)
+	var paidRes struct {
+		BalanceMicro int64 `json:"balance_micro"`
+	}
+	_ = json.Unmarshal(paid.Body.Bytes(), &paidRes)
+	if paid.Code != http.StatusOK || paidRes.BalanceMicro != 15_000_000 {
+		t.Fatalf("IDR mark-paid = %d %+v, want 15000000", paid.Code, paidRes)
+	}
+	var ev BillingEvent
+	external := fmt.Sprintf("credit:%d:invoice:%s", tenant.ID, idrRef)
+	if err := a.db.Where("external_ref = ?", external).First(&ev).Error; err != nil {
+		t.Fatal(err)
+	}
+	if ev.AmountMicro != 5_000_000 || !strings.Contains(ev.Note, "16000 IDR/USD") {
+		t.Fatalf("invoice event = %+v, want converted 5M micro-USD with audit note", ev)
+	}
+
+	// An explicit rate is accepted and frozen independently of later config.
+	customRef := "INV-IDR-CUSTOM"
+	w = doJSON(t, r, "POST", "/api/admin/invoices", a.adminKey, map[string]any{
+		"ref": customRef, "tenant_id": tenant.ID, "amount_micro": int64(20_000_000_000),
+		"exchange_rate": 10000,
+	})
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create custom-rate IDR invoice = %d, body=%s", w.Code, w.Body.String())
+	}
+	var custom Invoice
+	_ = json.Unmarshal(w.Body.Bytes(), &custom)
+	if custom.ExchangeRate != 10000 || custom.CreditAmountMicro != 2_000_000 {
+		t.Fatalf("custom-rate invoice = %+v, want 10000 IDR/USD -> 2M micro-USD", custom)
+	}
+
+	// USD remains available and credits 1:1, ignoring any supplied rate.
+	usdRef := "INV-USD-STILL-WORKS"
+	w = doJSON(t, r, "POST", "/api/admin/invoices", a.adminKey, map[string]any{
+		"ref": usdRef, "tenant_id": tenant.ID, "currency": "usd",
+		"amount_micro": 2_000_000, "exchange_rate": 16000,
+	})
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create USD invoice = %d, body=%s", w.Code, w.Body.String())
+	}
+	var usd Invoice
+	_ = json.Unmarshal(w.Body.Bytes(), &usd)
+	if usd.Currency != invoiceCurrencyUSD || usd.ExchangeRate != 1 || usd.CreditAmountMicro != 2_000_000 {
+		t.Fatalf("USD invoice = %+v, want USD 1:1", usd)
+	}
+	paid = doJSON(t, r, "POST", "/api/admin/invoices/"+usdRef+"/mark-paid", a.adminKey, nil)
+	_ = json.Unmarshal(paid.Body.Bytes(), &paidRes)
+	if paid.Code != http.StatusOK || paidRes.BalanceMicro != 17_000_000 {
+		t.Fatalf("USD mark-paid = %d %+v, want 17000000", paid.Code, paidRes)
+	}
+
+	unsupported := doJSON(t, r, "POST", "/api/admin/invoices", a.adminKey, map[string]any{
+		"ref": "INV-BAD-CURRENCY", "tenant_id": tenant.ID, "currency": "EUR", "amount_micro": 1000,
+	})
+	if unsupported.Code != http.StatusBadRequest {
+		t.Fatalf("unsupported currency = %d, want 400", unsupported.Code)
+	}
+	tiny := doJSON(t, r, "POST", "/api/admin/invoices", a.adminKey, map[string]any{
+		"ref": "INV-TINY-IDR", "tenant_id": tenant.ID, "amount_micro": 1,
+	})
+	if tiny.Code != http.StatusBadRequest {
+		t.Fatalf("unconvertible IDR amount = %d, want 400", tiny.Code)
 	}
 }
 

@@ -100,12 +100,17 @@ credit operations are safe to retry:
   fallback keys. Tenant proofs and trusted credits use **separate namespaces**
   (`pending:<tenant>:<ref>` vs `credit:<tenant>:<ref>`), so a tenant cannot
   pre-claim the key of a later legitimate payment notification.
-- Manual invoices are vendor-issued records in `invoices`. The console creates
-  drafts, prints a browser-ready invoice, sends or voids it, and `mark-paid`
-  credits the prepaid balance exactly once in the same transaction as the
-  `billing_events` row (`credit:<tenant>:invoice:<ref>`). Tenants can read only
-  their own invoice via `GET /v1/invoice/{ref}`; only the admin key can issue or
-  pay one.
+- Manual invoices are vendor-issued records in `invoices`. The console defaults
+  to **IDR** but also supports **USD**. Amounts are micro-units of the invoice's
+  currency (`amount_micro`, `lines[].unit_amount_micro`). IDR invoices are
+  converted to the micro-USD ledger at a rate frozen on the invoice: pass
+  `exchange_rate` explicitly or let the gateway use `billing.idr_per_usd` /
+  `GATEWAY_IDR_PER_USD` (default `16000`). `credit_amount_micro` is the resulting
+  ledger amount; USD invoices credit 1:1. The console creates drafts, prints a
+  browser-ready invoice, sends or voids it, and `mark-paid` credits the prepaid
+  balance exactly once in the same transaction as the `billing_events` row
+  (`credit:<tenant>:invoice:<ref>`). Tenants can read only their own invoice via
+  `GET /v1/invoice/{ref}`; only the admin key can issue or pay one.
 
   ```bash
   # Admin-key credit (credits immediately; retry-safe)
@@ -129,10 +134,12 @@ credit operations are safe to retry:
   curl -X POST http://localhost:8091/api/admin/billing-events/1/approve \
     -H "X-API-Key: $GATEWAY_ADMIN_KEY"
 
-  # Manual invoice: create a draft, then mark it paid (idempotent credit)
+  # Manual IDR invoice (Rp25,000 = 25_000_000_000 micro-IDR at 16,000 IDR/USD):
+  # omit exchange_rate to use the configured default; add "currency":"USD" and
+  # a micro-USD amount for a USD invoice.
   curl -X POST http://localhost:8091/api/admin/invoices \
     -H "X-API-Key: $GATEWAY_ADMIN_KEY" -H 'Content-Type: application/json' \
-    -d '{"ref":"INV-2026-001","tenant_id":1,"amount_micro":1000000}'
+    -d '{"ref":"INV-2026-001","tenant_id":1,"currency":"IDR","amount_micro":25000000000}'
   curl -X POST http://localhost:8091/api/admin/invoices/INV-2026-001/mark-paid \
     -H "X-API-Key: $GATEWAY_ADMIN_KEY" -H 'Content-Type: application/json' \
     -d '{"transaction_id":"TX-2026-001"}'

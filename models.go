@@ -106,24 +106,26 @@ type InvoiceLine struct {
 // the same idempotent credit ledger as trusted payment proofs, so the prepaid
 // balance cannot be credited twice for one invoice.
 type Invoice struct {
-	ID             uint          `gorm:"primaryKey" json:"id"`
-	Ref            string        `gorm:"uniqueIndex;not null" json:"ref"`
-	TenantID       uint          `gorm:"index;not null" json:"tenant_id"`
-	TenantName     string        `gorm:"-" json:"tenant_name,omitempty"`
-	Status         string        `gorm:"not null;default:draft" json:"status"` // draft | sent | paid | void
-	Currency       string        `gorm:"not null;default:USD" json:"currency"`
-	AmountMicro    int64         `gorm:"not null" json:"amount_micro"`
-	PeriodStart    string        `json:"period_start,omitempty"` // YYYY-MM-DD
-	PeriodEnd      string        `json:"period_end,omitempty"`   // YYYY-MM-DD
-	DueDate        string        `json:"due_date,omitempty"`     // YYYY-MM-DD
-	Lines          []InvoiceLine `gorm:"type:text;serializer:json" json:"lines"`
-	Note           string        `gorm:"type:text" json:"note,omitempty"`
-	BillingEventID *uint         `json:"billing_event_id,omitempty"`
-	CreatedAt      time.Time     `json:"created_at"`
-	UpdatedAt      time.Time     `json:"updated_at"`
-	SentAt         *time.Time    `json:"sent_at,omitempty"`
-	PaidAt         *time.Time    `json:"paid_at,omitempty"`
-	VoidAt         *time.Time    `json:"void_at,omitempty"`
+	ID                uint          `gorm:"primaryKey" json:"id"`
+	Ref               string        `gorm:"uniqueIndex;not null" json:"ref"`
+	TenantID          uint          `gorm:"index;not null" json:"tenant_id"`
+	TenantName        string        `gorm:"-" json:"tenant_name,omitempty"`
+	Status            string        `gorm:"not null;default:draft" json:"status"` // draft | sent | paid | void
+	Currency          string        `gorm:"not null;default:IDR" json:"currency"`
+	AmountMicro       int64         `gorm:"not null" json:"amount_micro"`            // in Currency's micro-unit
+	ExchangeRate      int64         `gorm:"not null;default:1" json:"exchange_rate"` // IDR per USD; 1 for USD
+	CreditAmountMicro int64         `gorm:"not null" json:"credit_amount_micro"`     // always micro-USD
+	PeriodStart       string        `json:"period_start,omitempty"`                  // YYYY-MM-DD
+	PeriodEnd         string        `json:"period_end,omitempty"`                    // YYYY-MM-DD
+	DueDate           string        `json:"due_date,omitempty"`                      // YYYY-MM-DD
+	Lines             []InvoiceLine `gorm:"type:text;serializer:json" json:"lines"`
+	Note              string        `gorm:"type:text" json:"note,omitempty"`
+	BillingEventID    *uint         `json:"billing_event_id,omitempty"`
+	CreatedAt         time.Time     `json:"created_at"`
+	UpdatedAt         time.Time     `json:"updated_at"`
+	SentAt            *time.Time    `json:"sent_at,omitempty"`
+	PaidAt            *time.Time    `json:"paid_at,omitempty"`
+	VoidAt            *time.Time    `json:"void_at,omitempty"`
 }
 
 func (Invoice) TableName() string { return "invoices" }

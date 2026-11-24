@@ -36,9 +36,10 @@ func genKey() string {
 
 // app wires the store, operator config and per-tenant billing state.
 type app struct {
-	db       *gorm.DB
-	cfg      *Config
-	adminKey string
+	db        *gorm.DB
+	cfg       *Config
+	adminKey  string
+	idrPerUSD int64 // operator-set IDR per 1 USD for manual IDR invoices
 	// trustedHost is the canonical host (host:port) the gateway is served on.
 	// When set, the same-origin CORS shortcut compares the request Origin
 	// against this value instead of the client-supplied Host header, which
@@ -317,6 +318,9 @@ const (
 	invoiceStatusSent  = "sent"
 	invoiceStatusPaid  = "paid"
 	invoiceStatusVoid  = "void"
+
+	invoiceCurrencyIDR = "IDR"
+	invoiceCurrencyUSD = "USD"
 )
 
 // Invoice refs become URL path segments and printable document numbers, so keep
@@ -2264,6 +2268,59 @@ func normalizeInvoiceLines(inputs []invoiceLineInput) ([]InvoiceLine, int64, err
 	return lines, total, nil
 }
 
+// normalizeInvoiceCurrency accepts the two currencies the gateway supports.
+// IDR is the default for vendor-issued invoices; USD remains available for
+// operators who settle directly in the ledger's own unit.
+func normalizeInvoiceCurrency(raw string) (string, error) {
+	cur := strings.ToUpper(strings.TrimSpace(raw))
+	if cur == "" {
+		return invoiceCurrencyIDR, nil
+	}
+	if cur != invoiceCurrencyIDR && cur != invoiceCurrencyUSD {
+		return "", errors.New("currency must be IDR or USD")
+	}
+	return cur, nil
+}
+
+// invoiceCreditAmount converts an invoice's own micro-unit into the gateway's
+// micro-USD ledger unit. The rate is frozen on the invoice at creation so a
+// later config change cannot alter what an already-issued invoice credits.
+func invoiceCreditAmount(amount int64, currency string, rate int64) (credit, effectiveRate int64, err error) {
+	if amount <= 0 {
+		return 0, 0, errors.New("amount_micro must be positive")
+	}
+	switch currency {
+	case invoiceCurrencyUSD:
+		return amount, 1, nil
+	case invoiceCurrencyIDR:
+		if rate <= 0 {
+			return 0, 0, errors.New("IDR exchange rate must be positive")
+		}
+		half := rate / 2
+		if amount > (1<<63-1)-half {
+			return 0, 0, errors.New("amount too large to convert")
+		}
+		credit = (amount + half) / rate // round to nearest micro-USD
+		if credit <= 0 {
+			return 0, 0, errors.New("amount is too small to convert to micro-USD")
+		}
+		return credit, rate, nil
+	default:
+		return 0, 0, errors.New("currency must be IDR or USD")
+	}
+}
+
+func invoiceAuditNote(note string, inv Invoice) string {
+	if inv.Currency != invoiceCurrencyIDR {
+		return note
+	}
+	detail := fmt.Sprintf("converted from %d micro-IDR at %d IDR/USD", inv.AmountMicro, inv.ExchangeRate)
+	if note == "" {
+		return detail
+	}
+	return note + "; " + detail
+}
+
 func (a *app) tenantFromRefs(id uint, key string) (*Tenant, error) {
 	switch {
 	case strings.TrimSpace(key) != "":
@@ -2386,16 +2443,17 @@ func (a *app) handleCreateInvoice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Ref         string             `json:"ref"`
-		TenantID    uint               `json:"tenant_id"`
-		TenantKey   string             `json:"tenant_key"`
-		AmountMicro int64              `json:"amount_micro"`
-		Currency    string             `json:"currency"`
-		PeriodStart string             `json:"period_start"`
-		PeriodEnd   string             `json:"period_end"`
-		DueDate     string             `json:"due_date"`
-		Lines       []invoiceLineInput `json:"lines"`
-		Note        string             `json:"note"`
+		Ref          string             `json:"ref"`
+		TenantID     uint               `json:"tenant_id"`
+		TenantKey    string             `json:"tenant_key"`
+		AmountMicro  int64              `json:"amount_micro"`
+		Currency     string             `json:"currency"`
+		ExchangeRate int64              `json:"exchange_rate"`
+		PeriodStart  string             `json:"period_start"`
+		PeriodEnd    string             `json:"period_end"`
+		DueDate      string             `json:"due_date"`
+		Lines        []invoiceLineInput `json:"lines"`
+		Note         string             `json:"note"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "bad body")
@@ -2434,19 +2492,19 @@ func (a *app) handleCreateInvoice(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "amount_micro must be positive")
 		return
 	}
-	currency := strings.ToUpper(strings.TrimSpace(req.Currency))
-	if currency == "" {
-		currency = "USD"
-	}
-	if len(currency) != 3 {
-		writeErr(w, http.StatusBadRequest, "currency must be a 3-letter code")
+	currency, err := normalizeInvoiceCurrency(req.Currency)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	for _, c := range currency {
-		if c < 'A' || c > 'Z' {
-			writeErr(w, http.StatusBadRequest, "currency must be a 3-letter code")
-			return
-		}
+	rate := req.ExchangeRate
+	if currency == invoiceCurrencyIDR && rate == 0 {
+		rate = a.idrPerUSD
+	}
+	credit, effectiveRate, err := invoiceCreditAmount(amount, currency, rate)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
 	}
 	for _, d := range []string{req.PeriodStart, req.PeriodEnd, req.DueDate} {
 		if !validInvoiceDate(d) {
@@ -2464,16 +2522,18 @@ func (a *app) handleCreateInvoice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	inv := Invoice{
-		Ref:         ref,
-		TenantID:    t.ID,
-		Status:      invoiceStatusDraft,
-		Currency:    currency,
-		AmountMicro: amount,
-		PeriodStart: strings.TrimSpace(req.PeriodStart),
-		PeriodEnd:   strings.TrimSpace(req.PeriodEnd),
-		DueDate:     strings.TrimSpace(req.DueDate),
-		Lines:       lines,
-		Note:        strings.TrimSpace(req.Note),
+		Ref:               ref,
+		TenantID:          t.ID,
+		Status:            invoiceStatusDraft,
+		Currency:          currency,
+		AmountMicro:       amount,
+		ExchangeRate:      effectiveRate,
+		CreditAmountMicro: credit,
+		PeriodStart:       strings.TrimSpace(req.PeriodStart),
+		PeriodEnd:         strings.TrimSpace(req.PeriodEnd),
+		DueDate:           strings.TrimSpace(req.DueDate),
+		Lines:             lines,
+		Note:              strings.TrimSpace(req.Note),
 	}
 	if err := a.db.Create(&inv).Error; err != nil {
 		log.Printf("[invoices] create failed: ref=%s err=%v", ref, err)
@@ -2602,8 +2662,9 @@ func (a *app) handleVoidInvoice(w http.ResponseWriter, r *http.Request) {
 }
 
 // markInvoicePaid credits the tenant exactly once and changes the invoice in a
-// single transaction. The credit reuses the billing_events unique index, so a
-// retry, a stale tenant proof or a separate trusted credit cannot double-pay.
+// single transaction. IDR invoices credit their frozen micro-USD equivalent;
+// USD invoices credit their face amount. The ledger unique index plus the
+// credited invoice/transaction guard stop retries and stale proofs doubling.
 func (a *app) markInvoicePaid(ref, transactionID, proofURL, note string) (Invoice, bool, int64, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -2620,6 +2681,13 @@ func (a *app) markInvoicePaid(ref, transactionID, proofURL, note string) (Invoic
 		if inv.Status != invoiceStatusDraft && inv.Status != invoiceStatusSent {
 			return errInvoiceNotPayable
 		}
+		if inv.CreditAmountMicro <= 0 {
+			credit, rate, err := invoiceCreditAmount(inv.AmountMicro, inv.Currency, inv.ExchangeRate)
+			if err != nil {
+				return err
+			}
+			inv.CreditAmountMicro, inv.ExchangeRate = credit, rate
+		}
 		txID := strings.TrimSpace(transactionID)
 		if err := a.ensureNoCreditedRef(tx, inv.TenantID, inv.Ref, txID); err != nil {
 			return err
@@ -2629,13 +2697,13 @@ func (a *app) markInvoicePaid(ref, transactionID, proofURL, note string) (Invoic
 			InvoiceRef:    inv.Ref,
 			TransactionID: txID,
 			ProofURL:      strings.TrimSpace(proofURL),
-			Note:          strings.TrimSpace(note),
+			Note:          invoiceAuditNote(strings.TrimSpace(note), inv),
 		}
-		ev, fresh, err := a.creditEventTx(tx, inv.TenantID, externalRef, billingKindInvoice, inv.AmountMicro, extra)
+		ev, fresh, err := a.creditEventTx(tx, inv.TenantID, externalRef, billingKindInvoice, inv.CreditAmountMicro, extra)
 		if err != nil {
 			return err
 		}
-		if !fresh && (ev.TenantID != inv.TenantID || ev.AmountMicro != inv.AmountMicro) {
+		if !fresh && (ev.TenantID != inv.TenantID || ev.AmountMicro != inv.CreditAmountMicro) {
 			return fmt.Errorf("%w with a different amount", errAlreadyCredited)
 		}
 		eventID := ev.ID

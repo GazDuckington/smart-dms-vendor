@@ -55,10 +55,20 @@ func main() {
 		log.Fatal("GATEWAY_ADMIN_KEY is required")
 	}
 
+	idrPerUSD := cfg.Billing.IDRPerUSD
+	if v := strings.TrimSpace(os.Getenv("GATEWAY_IDR_PER_USD")); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || n <= 0 {
+			log.Fatalf("invalid GATEWAY_IDR_PER_USD: %q", v)
+		}
+		idrPerUSD = n
+	}
+
 	a := &app{
 		db:          db,
 		cfg:         cfg,
 		adminKey:    adminKey,
+		idrPerUSD:   idrPerUSD,
 		trustedHost: strings.TrimSpace(getenv("GATEWAY_TRUSTED_HOST", "")),
 		webhooks:    NewWebhookService(db),
 	}

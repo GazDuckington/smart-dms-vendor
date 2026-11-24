@@ -15,6 +15,9 @@
 # "task". Raise it if a deployment needs longer replies.
 billing:
   default_output_reserve_tokens: 4096
+  # Manual IDR invoices are converted to the gateway's micro-USD ledger at
+  # this fixed rate. GATEWAY_IDR_PER_USD in .env overrides it at runtime.
+  idr_per_usd: 16000
 
 providers:
   ollama:

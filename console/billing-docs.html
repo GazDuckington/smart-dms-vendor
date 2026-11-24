@@ -54,7 +54,8 @@
 
       <h3>1. Money model</h3>
       <ul>
-        <li>All amounts are <strong>micro-USD</strong>: <code>1,000,000 = $1.00</code>.</li>
+        <li>Model prices, balances, top-ups and ledger rows are <strong>micro-USD</strong>: <code>1,000,000 = $1.00</code>.</li>
+        <li>Manual invoices default to <strong>IDR</strong> and use micro-IDR amounts (<code>1,000,000 = Rp1</code>). USD invoices are also supported and credit 1:1. IDR is converted at a fixed rate (<code>billing.idr_per_usd</code> / <code>GATEWAY_IDR_PER_USD</code>, default <code>16000</code>) frozen on each invoice; <code>credit_amount_micro</code> is the resulting micro-USD amount added when paid.</li>
         <li>Each model has <code>price_per_1m_input_micro</code> and <code>price_per_1m_output_micro</code>. Cost = <code>(input × priceIn + output × priceOut) / 1,000,000</code>, rounded up to at least <code>1</code> micro for a non-free call.</li>
         <li>A tenant has a prepaid <code>balance_micro</code> plus a subscription with monthly input/output token allotments. <code>0</code> means unlimited.</li>
         <li>Price-<code>0</code> models are recorded in usage but do not reduce the balance. A zero balance is still a hard stop for every call.</li>
@@ -107,16 +108,16 @@
       <h3>5. Manual invoices</h3>
       <p>Use <strong>console → Invoices → Create manual invoice</strong> to bill a tenant for usage, a top-up agreement or an adjustment. The invoice is a record of money owed; nothing is credited until you mark it paid.</p>
       <ol>
-        <li>Choose a tenant, a stable reference, currency, amount or line items, billing period, due date and optional note. Line items use <code>description|quantity|unit_amount_micro</code>, one per line; the amount becomes their sum.</li>
+        <li>Choose a tenant, a stable reference, currency (<strong>IDR</strong> by default, or USD), amount or line items, billing period, due date and optional note. Amounts use micro-units of that currency. For IDR, review the <strong>IDR per USD</strong> rate; it is frozen on the invoice. Line items use <code>description|quantity|unit_amount_micro</code>, one per line; the amount becomes their sum.</li>
         <li>The row starts as <code>draft</code>. Click <strong>Print</strong> to open a print-ready page, then use the browser's <strong>Print / Save as PDF</strong> and send it to the tenant.</li>
         <li><strong>Send</strong> moves a draft to <code>sent</code>. <strong>Void</strong> is allowed only from <code>draft</code> or <code>sent</code>; a paid invoice cannot be voided.</li>
-        <li><strong>Mark paid</strong> optionally records a transaction ID. In one transaction the gateway writes a <code>billing_events</code> row in namespace <code>credit:&lt;tenant&gt;:invoice:&lt;ref&gt;</code>, adds the invoice amount to the prepaid balance, stores <code>paid_at</code> and links the event. Retries are no-ops, and an already-credited invoice/transaction reference returns <code>409</code>.</li>
+        <li><strong>Mark paid</strong> optionally records a transaction ID. In one transaction the gateway writes a <code>billing_events</code> row in namespace <code>credit:&lt;tenant&gt;:invoice:&lt;ref&gt;</code>, adds <code>credit_amount_micro</code> to the prepaid balance (the IDR equivalent for IDR invoices, the face amount for USD), stores <code>paid_at</code> and links the event. Retries are no-ops, and an already-credited invoice/transaction reference returns <code>409</code>.</li>
         <li>Tenants can read their own invoice with <code>GET /v1/invoice/{ref}</code> and their tenant key. A tenant key cannot create, send, void or mark an invoice paid.</li>
       </ol>
       <pre><code>curl -X POST http://localhost:8091/api/admin/invoices \
   -H "X-API-Key: $GATEWAY_ADMIN_KEY" -H 'Content-Type: application/json' \
   -d '{
-    "ref": "INV-2026-001", "tenant_id": 1, "amount_micro": 25000000,
+    "ref": "INV-2026-001", "tenant_id": 1, "currency": "IDR", "amount_micro": 25000000000,
     "period_start": "2026-11-01", "period_end": "2026-11-30",
     "due_date": "2026-12-05", "note": "Prepaid top-up"
   }'
@@ -124,7 +125,7 @@
 curl -X POST http://localhost:8091/api/admin/invoices/INV-2026-001/mark-paid \
   -H "X-API-Key: $GATEWAY_ADMIN_KEY" -H 'Content-Type: application/json' \
   -d '{"transaction_id":"TX-2026-001"}'</code></pre>
-      <p class="note">The console generates a printable HTML document, not a background PDF generator or email sender. Keep the invoice reference for reconciliation.</p>
+      <p class="note">The console generates a printable HTML document, not a background PDF generator or email sender. Keep the invoice reference for reconciliation. To issue USD instead, send <code>"currency":"USD"</code> with a micro-USD <code>amount_micro</code>; it credits 1:1. If a tenant submits a payment proof for an IDR invoice, its <code>amount_micro</code> should be the invoice's <code>credit_amount_micro</code> so the pending event matches what approval will credit.</p>
 
       <h3>6. Other ways to credit a tenant</h3>
       <p><strong>Console:</strong> Tenants → <em>Top up</em>. The browser generates a UUID idempotency key, so a retry cannot double-credit.</p>
@@ -202,7 +203,8 @@ curl -X POST http://localhost:8091/api/admin/invoices/INV-2026-001/mark-paid \
 
       <h3>1. Model uang</h3>
       <ul>
-        <li>Semua nominal dalam <strong>mikro-USD</strong>: <code>1.000.000 = $1,00</code>.</li>
+        <li>Harga model, saldo, top-up, dan baris ledger dalam <strong>mikro-USD</strong>: <code>1.000.000 = $1,00</code>.</li>
+        <li>Invoice manual secara bawaan memakai <strong>IDR</strong> dengan nominal mikro-IDR (<code>1.000.000 = Rp1</code>). Invoice USD juga didukung dan mengkredit 1:1. IDR dikonversi pada kurs tetap (<code>billing.idr_per_usd</code> / <code>GATEWAY_IDR_PER_USD</code>, bawaan <code>16000</code>) yang dibekukan pada invoice; <code>credit_amount_micro</code> adalah nominal mikro-USD yang ditambahkan saat lunas.</li>
         <li>Setiap model memiliki <code>price_per_1m_input_micro</code> dan <code>price_per_1m_output_micro</code>. Biaya = <code>(input × priceIn + output × priceOut) / 1.000.000</code>, minimal <code>1</code> mikro untuk panggilan berbayar.</li>
         <li>Setiap tenant memiliki <code>balance_micro</code> prabayar dan langganan dengan kuota token input/output bulanan. <code>0</code> berarti tidak terbatas.</li>
         <li>Model dengan harga <code>0</code> tetap dicatat, tetapi tidak mengurangi saldo. Saldo nol tetap menghentikan semua panggilan.</li>
@@ -255,16 +257,16 @@ curl -X POST http://localhost:8091/api/admin/invoices/INV-2026-001/mark-paid \
       <h3>5. Invoice manual</h3>
       <p>Gunakan <strong>konsol → Invoices → Create manual invoice</strong> untuk menagih tenant atas pemakaian, kesepakatan top-up, atau penyesuaian. Invoice adalah catatan utang; saldo belum berubah sampai Anda menandainya lunas.</p>
       <ol>
-        <li>Pilih tenant, referensi yang stabil, mata uang, nominal atau baris invoice, periode, jatuh tempo, dan catatan opsional. Baris memakai format <code>deskripsi|jumlah|nominal_satuan_mikro</code>, satu per baris; nominal menjadi jumlah baris tersebut.</li>
+        <li>Pilih tenant, referensi yang stabil, mata uang (<strong>IDR</strong> sebagai bawaan, atau USD), nominal atau baris invoice, periode, jatuh tempo, dan catatan opsional. Nominal memakai mikro-unit mata uang tersebut. Untuk IDR, periksa <strong>IDR per USD</strong>; kurs dibekukan pada invoice. Baris memakai format <code>deskripsi|jumlah|nominal_satuan_mikro</code>, satu per baris; nominal menjadi jumlah baris tersebut.</li>
         <li>Baris awalnya berstatus <code>draft</code>. Klik <strong>Print</strong> untuk membuka halaman siap cetak, lalu gunakan <strong>Print / Save as PDF</strong> browser dan kirim ke tenant.</li>
         <li><strong>Send</strong> mengubah draft menjadi <code>sent</code>. <strong>Void</strong> hanya boleh dari <code>draft</code> atau <code>sent</code>; invoice yang sudah lunas tidak bisa di-void.</li>
-        <li><strong>Mark paid</strong> dapat mencatat ID transaksi. Dalam satu transaksi, gateway menulis event <code>billing_events</code> di namespace <code>credit:&lt;tenant&gt;:invoice:&lt;ref&gt;</code>, menambah saldo prabayar, menyimpan <code>paid_at</code>, dan mengaitkan event. Pengulangan menjadi no-op, dan referensi invoice/transaksi yang sudah dikredit mengembalikan <code>409</code>.</li>
+        <li><strong>Mark paid</strong> dapat mencatat ID transaksi. Dalam satu transaksi, gateway menulis event <code>billing_events</code> di namespace <code>credit:&lt;tenant&gt;:invoice:&lt;ref&gt;</code>, menambahkan <code>credit_amount_micro</code> ke saldo prabayar (padanan USD untuk IDR, atau nominal invoice untuk USD), menyimpan <code>paid_at</code>, dan mengaitkan event. Pengulangan menjadi no-op, dan referensi invoice/transaksi yang sudah dikredit mengembalikan <code>409</code>.</li>
         <li>Tenant dapat membaca invoice miliknya lewat <code>GET /v1/invoice/{ref}</code> dengan API key tenant. API key tenant tidak bisa membuat, mengirim, me-void, atau menandai invoice lunas.</li>
       </ol>
       <pre><code>curl -X POST http://localhost:8091/api/admin/invoices \
   -H "X-API-Key: $GATEWAY_ADMIN_KEY" -H 'Content-Type: application/json' \
   -d '{
-    "ref": "INV-2026-001", "tenant_id": 1, "amount_micro": 25000000,
+    "ref": "INV-2026-001", "tenant_id": 1, "currency": "IDR", "amount_micro": 25000000000,
     "period_start": "2026-11-01", "period_end": "2026-11-30",
     "due_date": "2026-12-05", "note": "Top-up prabayar"
   }'
@@ -272,7 +274,7 @@ curl -X POST http://localhost:8091/api/admin/invoices/INV-2026-001/mark-paid \
 curl -X POST http://localhost:8091/api/admin/invoices/INV-2026-001/mark-paid \
   -H "X-API-Key: $GATEWAY_ADMIN_KEY" -H 'Content-Type: application/json' \
   -d '{"transaction_id":"TX-2026-001"}'</code></pre>
-      <p class="note">Konsol menghasilkan dokumen HTML siap cetak, bukan generator PDF latar belakang atau pengirim email. Simpan referensi invoice untuk rekonsiliasi.</p>
+      <p class="note">Konsol menghasilkan dokumen HTML siap cetak, bukan generator PDF latar belakang atau pengirim email. Simpan referensi invoice untuk rekonsiliasi. Untuk menerbitkan USD, kirim <code>"currency":"USD"</code> dengan <code>amount_micro</code> dalam mikro-USD; kreditnya 1:1. Jika tenant mengirim bukti pembayaran untuk invoice IDR, <code>amount_micro</code>-nya harus <code>credit_amount_micro</code> invoice tersebut agar event pending cocok dengan nominal yang dikredit saat disetujui.</p>
 
       <h3>6. Cara lain menambah saldo tenant</h3>
       <p><strong>Konsol:</strong> Tenants → <em>Top up</em>. Browser membuat kunci idempotensi UUID, sehingga pengulangan tidak menambah saldo dua kali.</p>

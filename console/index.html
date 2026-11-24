@@ -93,16 +93,18 @@
           <div class="form-row" style="margin-top:8px">
             <div><label class="muted">Tenant</label><select id="iTenant"></select></div>
             <div><label class="muted">Reference</label><input id="iRef" placeholder="INV-2026-001"></div>
-            <div><label class="muted">Currency</label><input id="iCurrency" value="USD" maxlength="3"></div>
-            <div><label class="muted">Amount (micro-USD)</label><input id="iAmount" type="number" min="1" placeholder="25000000"></div>
+            <div><label class="muted">Currency</label><select id="iCurrency" onchange="syncCurrencyLabels()"><option value="IDR" selected>IDR (default)</option><option value="USD">USD</option></select></div>
+            <div><label class="muted">IDR per USD</label><input id="iRate" type="number" min="1" value="16000"></div>
+            <div><label class="muted" id="iAmountLabel">Amount (micro-IDR)</label><input id="iAmount" type="number" min="1" placeholder="400000000000"></div>
             <div><label class="muted">Period start</label><input id="iPeriodStart" type="date"></div>
             <div><label class="muted">Period end</label><input id="iPeriodEnd" type="date"></div>
             <div><label class="muted">Due date</label><input id="iDueDate" type="date"></div>
           </div>
           <div class="form-row">
-            <div style="grid-column:span 2"><label class="muted">Lines — description|quantity|unit amount (micro-USD), one per line</label><textarea id="iLines" rows="3" placeholder="AI usage|1|25000000"></textarea></div>
+            <div style="grid-column:span 2"><label class="muted" id="iLinesLabel">Lines — description|quantity|unit amount (micro-IDR), one per line</label><textarea id="iLines" rows="3" placeholder="AI usage|1|400000000000"></textarea></div>
             <div><label class="muted">Note</label><textarea id="iNote" rows="3" placeholder="Shown on the printable invoice"></textarea></div>
           </div>
+          <p class="muted" id="iCurrencyHint">IDR is converted to the gateway's USD prepaid ledger at this fixed rate; USD credits 1:1.</p>
           <p class="muted">Leave lines empty for a single adjustment line. When lines are supplied, the amount is their sum.</p>
           <button class="act" onclick="createInvoice()">Create draft</button>
         </div>
@@ -114,8 +116,8 @@
           </div>
           <div style="overflow-x:auto">
             <table>
-              <thead><tr><th>Ref</th><th>Tenant</th><th>Period</th><th>Amount</th><th>Status</th><th>Credit event</th><th class="right">Actions</th></tr></thead>
-              <tbody id="manualInvoiceRows"><tr><td colspan="7" class="muted">Click Refresh to load invoices.</td></tr></tbody>
+              <thead><tr><th>Ref</th><th>Tenant</th><th>Period</th><th>Amount</th><th>Credits (USD)</th><th>Status</th><th>Credit event</th><th class="right">Actions</th></tr></thead>
+              <tbody id="manualInvoiceRows"><tr><td colspan="8" class="muted">Click Refresh to load invoices.</td></tr></tbody>
             </table>
           </div>
         </div>
