@@ -71,6 +71,49 @@
 
   // Read-only view of the effective CORS allow-list. The tenants table is the
   // source of truth: only enabled tenants contribute origins.
+  async function loadInvoices(){
+    $("invoiceRows").innerHTML = '<tr><td colspan="8" class="muted">Loading…</td></tr>';
+    $("billingEventRows").innerHTML = '<tr><td colspan="7" class="muted">Loading…</td></tr>';
+    try{
+      const td = await api("/api/admin/tenants");
+      const list = td.data||[];
+      const perTenant = await Promise.all(list.map(async (t)=>{
+        try{
+          const d = await api("/api/admin/tenants/"+t.id+"/usage-by-model");
+          return (d.data||[]).map(r=>({tenant:t.name||("Tenant "+t.id), ...r}));
+        }catch(e){ return [{tenant:t.name||("Tenant "+t.id), model:"error: "+e.message}]; }
+      }));
+      const rows = perTenant.reduce((all, part)=>all.concat(part), []);
+      $("invoiceRows").innerHTML = rows.length
+        ? rows.map(r=>'<tr><td>'+escapeHtml(r.tenant)+'</td><td><code>'+escapeHtml(r.model)+'</code></td><td>'+escapeHtml(fmtN(r.input_tokens||0))+'</td><td>'+escapeHtml(fmtN(r.output_tokens||0))+'</td><td>'+escapeHtml(fmtMicro(r.cost_micro||0))+'</td><td>'+escapeHtml(fmtMicro(r.attempted_cost_micro||0))+'</td><td>'+(r.unpaid_calls?'<span class="badge off">'+escapeHtml(r.unpaid_calls)+'</span>':'<span class="muted">0</span>')+'</td><td>'+escapeHtml(r.call_count||0)+'</td></tr>').join("")
+        : '<tr><td colspan="8" class="muted">No usage recorded this month yet.</td></tr>';
+
+      const ed = await api("/api/admin/billing-events");
+      const names = new Map(list.map(t=>[t.id, t.name||("Tenant "+t.id)]));
+      const events = ed.data||[];
+      $("billingEventRows").innerHTML = events.length
+        ? events.map(ev=>{
+            const status = ev.status==="credited" ? '<span class="badge on">credited</span>' : '<span class="badge off">'+escapeHtml(ev.status||"pending")+'</span>';
+            const act = ev.status==="pending" ? '<button class="act" onclick="approveBillingEvent('+escapeHtml(ev.id)+')">Approve</button>' : '<span class="muted">—</span>';
+            return '<tr><td>'+escapeHtml(names.get(ev.tenant_id)||("Tenant "+ev.tenant_id))+'</td><td><code>'+escapeHtml(ev.external_ref)+'</code></td><td>'+escapeHtml(ev.invoice_ref||"")+'</td><td>'+escapeHtml(ev.transaction_id||"")+'</td><td>'+escapeHtml(fmtMicro(ev.amount_micro||0))+'</td><td>'+status+'</td><td>'+act+'</td></tr>';
+          }).join("")
+        : '<tr><td colspan="7" class="muted">No billing events yet.</td></tr>';
+    }catch(e){
+      $("invoiceRows").innerHTML = '<tr><td colspan="8" class="muted">Error: '+escapeHtml(e.message)+'</td></tr>';
+      $("billingEventRows").innerHTML = '<tr><td colspan="7" class="muted">Error: '+escapeHtml(e.message)+'</td></tr>';
+    }
+  }
+  window.loadInvoices = loadInvoices;
+
+  window.approveBillingEvent = async function(id){
+    if(!confirm("Approve billing event "+id+"? This credits the tenant exactly once.")) return;
+    try{
+      await api("/api/admin/billing-events/"+id+"/approve","POST");
+      await loadInvoices();
+      await loadTenants();
+    }catch(e){ alert(e.message); }
+  };
+
   async function loadActiveOrigins(){
     const d = await api("/api/admin/tenants");
     const seen = new Set(), out = [];
@@ -200,7 +243,7 @@
   });
 
   async function changeTenantSub(id,val){ const body = val===""?{clear_subscription:true}:{subscription_id:parseInt(val,10)}; try{await api("/api/admin/tenants/"+id,"PUT",body); await loadTenants();}catch(ex){alert(ex.message);} }
-  function topup(id){ const t=tenants.find(x=>x.id===id); const amt=prompt("Top up "+(t?t.name:id)+" by (micro-USD):","1000000"); if(amt===null)return; api("/api/admin/tenants/"+id+"/topup","POST",{amount_micro:parseInt(amt,10)}).then(loadTenants).catch(ex=>alert(ex.message)); }
+  function topup(id){ const t=tenants.find(x=>x.id===id); const amt=prompt("Top up "+(t?t.name:id)+" by (micro-USD):","1000000"); if(amt===null)return; const n=parseInt(amt,10); if(!(n>0)){alert("amount_micro must be positive");return;} const key=(window.crypto&&crypto.randomUUID)?crypto.randomUUID():("console-"+Date.now()+"-"+Math.random().toString(36).slice(2)); api("/api/admin/tenants/"+id+"/topup","POST",{amount_micro:n,idempotency_key:key}).then(loadTenants).catch(ex=>alert(ex.message)); }
   async function regenKey(id){ const t=tenants.find(x=>x.id===id); if(!confirm("Regenerate API key for "+(t?t.name:id)+"? The current key stops working immediately."))return; const r=await api("/api/admin/tenants/"+id+"/regenerate-key","POST"); showKeyFor(r.name||(t?t.name:("Tenant "+id)), r.key); await loadTenants(); }
   function editTenant(id){ editingId=id; const t=tenants.find(x=>x.id===id); $("eName").value=t.name; $("eEnabled").value=String(t.enabled); $("eOrigins").value=(t.allowed_origins||[]).join("\n"); const sel=$("eSub"); sel.innerHTML='<option value="">(none / unlimited)</option>'+subs.map(s=>'<option value="'+escapeHtml(s.id)+'"'+(t.subscription&&t.subscription.id===s.id?" selected":"")+'>'+escapeHtml(s.name)+'</option>').join(""); $("editModal").classList.add("open"); }
   window.closeModal = function(){ $("editModal").classList.remove("open"); editingId=null; };

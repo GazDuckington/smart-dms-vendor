@@ -313,3 +313,13 @@ func estimateMsgTokens(msgs []chatMessage) int64 {
 	}
 	return int64(n/4 + len(msgs))
 }
+
+// estimateProviderMsgTokens is the same coarse estimate for the final messages
+// after vendor prompt injection, which use the provider's msg type.
+func estimateProviderMsgTokens(msgs []msg) int64 {
+	var n int
+	for _, m := range msgs {
+		n += len(m.Role) + len(m.Content)
+	}
+	return int64(n/4 + len(msgs))
+}

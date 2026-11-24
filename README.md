@@ -71,6 +71,49 @@ make up                 # Postgres → migrate → gateway + ollama + anydoc
   generically; the actual request is where the origin check runs.
 - **Admin API:** everything under `/api/admin/*` requires `GATEWAY_ADMIN_KEY`.
 
+## Billing correctness
+
+The ledger separates **attempted** cost from the amount actually debited, and
+credit operations are safe to retry:
+
+- `usage_records.charge_status` is `paid` or `insufficient`.
+  `attempted_cost_micro` is what the tokens would have cost; `cost_micro`
+  remains the amount actually removed from the balance so totals stay honest.
+  Historical rows are backfilled to `attempted_cost_micro = cost_micro` by
+  migration `000004`.
+- Before a paid provider call, the gateway rejects a request with `402` when
+  the estimated input cost plus any configured `num_predict` output reserve
+  exceeds the prepaid balance. For tasks without `num_predict`, output is only
+  known afterward; an unaffordable reply is still delivered but recorded as
+  `insufficient` for reconciliation. Zero balance remains a hard stop even for
+  free models.
+- Top-ups and payment notifications accept an `idempotency_key`. Repeating the
+  same key never credits twice. For compatibility, `transaction_id` and then
+  `invoice_ref` are used as fallback keys for `POST /v1/tenant-status`.
+
+  ```bash
+  # Admin-key credit (credits immediately; retry-safe)
+  curl -X POST http://localhost:8091/api/admin/tenants/1/topup \
+    -H "X-API-Key: $GATEWAY_ADMIN_KEY" -H 'Content-Type: application/json' \
+    -d '{"amount_micro":1000000,"idempotency_key":"PAY-2026-11-001"}'
+
+  # Tenant-submitted proof (recorded as pending; never self-credits)
+  curl -X POST http://localhost:8091/v1/tenant-status \
+    -H "X-API-Key: $TENANT_KEY" -H 'Content-Type: application/json' \
+    -d '{"status":"paid","invoice_ref":"INV-1","transaction_id":"TX-1","amount_micro":1000000,"proof_url":"https://pay.test/INV-1"}'
+
+  # Operator reviews and approves exactly once
+  curl http://localhost:8091/api/admin/billing-events \
+    -H "X-API-Key: $GATEWAY_ADMIN_KEY"
+  curl -X POST http://localhost:8091/api/admin/billing-events/1/approve \
+    -H "X-API-Key: $GATEWAY_ADMIN_KEY"
+  ```
+
+  A trusted caller using `GATEWAY_ADMIN_KEY` on `/v1/tenant-status` may credit
+  directly by including `tenant_key` or `tenant_id`; a tenant key only records
+  a pending proof. `GET /api/tenant` and the admin tenant views also expose
+  `usage_this_month.attempted_cost_micro` and `unpaid_calls`.
+
 ## Notes
 
 - The gateway's Postgres is a *separate cluster* from the client's `smart_dms`

@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 func genKey() string {
@@ -179,6 +180,21 @@ func (a *app) monthUsage(t *Tenant) (in, out, cost int64) {
 	return
 }
 
+// monthBillingUsage adds the unpaid/attempted picture used by billing reports.
+// CostMicro stays the amount actually debited; attempted_cost_micro and unpaid
+// calls expose work that was delivered but could not be charged.
+func (a *app) monthBillingUsage(t *Tenant) (in, out, cost, attempted, unpaid int64) {
+	monthStart := time.Now().UTC()
+	monthStart = time.Date(monthStart.Year(), monthStart.Month(), 1, 0, 0, 0, 0, time.UTC)
+	a.db.Model(&UsageRecord{}).
+		Select("COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), "+
+			"COALESCE(SUM(cost_micro),0), COALESCE(SUM(attempted_cost_micro),0), "+
+			"COALESCE(SUM(CASE WHEN charge_status <> 'paid' THEN 1 ELSE 0 END),0)").
+		Where("tenant_id = ? AND created_at >= ?", t.ID, monthStart).
+		Row().Scan(&in, &out, &cost, &attempted, &unpaid)
+	return
+}
+
 // subscriptionFor loads the tenant's subscription class (nil-safe).
 func (a *app) subscriptionFor(t *Tenant) *Subscription {
 	if t.SubscriptionID == nil {
@@ -221,35 +237,219 @@ func writeErr(w http.ResponseWriter, status int, msg string) {
 // Metering
 // ---------------------------------------------------------------------------
 
-// meter charges the tenant for one call: computes cost from token counts and
-// per-model pricing, decrements the balance and appends the ledger row.
-func (a *app) meter(t *Tenant, m *ModelConfig, kind string, in, out int64) {
+// chargeMicro is the single pricing rule used by both the pre-flight check and
+// the post-call meter. Prices are micro-USD per 1M tokens; a non-free call that
+// truncates to zero still costs 1 micro, while a price-0 model stays free.
+func chargeMicro(m *ModelConfig, in, out int64) int64 {
 	raw := in*m.Price1MInMicro + out*m.Price1MOutMicro
 	cost := raw / 1_000_000
-	// Round up only when there is a non-zero price that truncated to zero, so
-	// intentionally free models (price 0) stay free while tiny paid calls still
-	// cost at least 1 micro.
 	if cost == 0 && raw > 0 {
 		cost = 1
 	}
+	return cost
+}
+
+// reserveOutputTokens is the worst-case output we can know before a provider
+// call. Tasks with a configured num_predict reserve that many tokens; tasks
+// without one can only be guarded on input, with the real output cost recorded
+// by meter() afterwards.
+func reserveOutputTokens(tpl PromptTemplate) int64 {
+	if tpl.NumPredict > 0 {
+		return int64(tpl.NumPredict)
+	}
+	return 0
+}
+
+// checkAffordable rejects a call before it reaches a paid provider when even
+// the known part of its cost exceeds the tenant's prepaid balance. A zero
+// balance remains a hard stop even for free models, matching existing policy.
+func (a *app) checkAffordable(t *Tenant, m *ModelConfig, in, out int64) error {
+	balance := a.tenantBalance(t)
+	if balance <= 0 {
+		return errNoBalance
+	}
+	if cost := chargeMicro(m, in, out); cost > balance {
+		return fmt.Errorf("insufficient balance: need %d micro, have %d", cost, balance)
+	}
+	return nil
+}
+
+// Billing events carry a caller-supplied idempotency key. The unique index in
+// billing_events is the real guard; ON CONFLICT DO NOTHING keeps a retry from
+// aborting a Postgres transaction or looking like a server error.
+const (
+	billingKindTopup = "topup"
+	billingKindProof = "payment_proof"
+
+	billingStatusPending  = "pending"
+	billingStatusCredited = "credited"
+)
+
+// creditEvent records a unique credit and adds its amount to the tenant in one
+// transaction. A repeated external ref is a no-op, so retried top-ups and
+// payment notifications cannot credit twice.
+func (a *app) creditEvent(t *Tenant, externalRef, kind string, amount int64, extra BillingEvent) (bool, error) {
+	if strings.TrimSpace(externalRef) == "" {
+		return false, errors.New("missing billing idempotency key")
+	}
+	if amount <= 0 {
+		return false, errors.New("amount_micro must be positive")
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	now := time.Now().UTC()
+	ev := BillingEvent{
+		ExternalRef:   externalRef,
+		TenantID:      t.ID,
+		Kind:          kind,
+		AmountMicro:   amount,
+		Status:        billingStatusCredited,
+		InvoiceRef:    extra.InvoiceRef,
+		TransactionID: extra.TransactionID,
+		ProofURL:      extra.ProofURL,
+		Note:          extra.Note,
+		CreditedAt:    &now,
+	}
+	credited := false
+	err := a.db.Transaction(func(tx *gorm.DB) error {
+		insert := tx.Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "external_ref"}},
+			DoNothing: true,
+		}).Create(&ev)
+		if insert.Error != nil {
+			return insert.Error
+		}
+		if insert.RowsAffected == 0 {
+			return nil // already credited; the unique index did its job
+		}
+		res := tx.Model(&Tenant{}).Where("id = ?", t.ID).
+			UpdateColumn("balance", gorm.Expr("balance + ?", amount))
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return fmt.Errorf("tenant %d disappeared while crediting", t.ID)
+		}
+		credited = true
+		return nil
+	})
+	return credited, err
+}
+
+// recordPendingProof stores a tenant-submitted payment notification for later
+// operator approval. It never credits balance by itself: only the vendor admin
+// key may do that directly.
+func (a *app) recordPendingProof(t *Tenant, externalRef string, amount int64, extra BillingEvent) (bool, error) {
+	if strings.TrimSpace(externalRef) == "" {
+		return false, errors.New("missing billing idempotency key")
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	ev := BillingEvent{
+		ExternalRef:   externalRef,
+		TenantID:      t.ID,
+		Kind:          billingKindProof,
+		AmountMicro:   amount,
+		Status:        billingStatusPending,
+		InvoiceRef:    extra.InvoiceRef,
+		TransactionID: extra.TransactionID,
+		ProofURL:      extra.ProofURL,
+		Note:          extra.Note,
+	}
+	res := a.db.Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "external_ref"}},
+		DoNothing: true,
+	}).Create(&ev)
+	if res.Error != nil {
+		return false, res.Error
+	}
+	if res.RowsAffected == 0 {
+		return false, nil // duplicate notification
+	}
+	return true, nil
+}
+
+// approveBillingEvent credits a pending proof exactly once. The conditional
+// status update plus the shared mutex make concurrent approvals safe.
+func (a *app) approveBillingEvent(id uint) (BillingEvent, bool, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	var ev BillingEvent
+	changed := false
+	err := a.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.First(&ev, id).Error; err != nil {
+			return err
+		}
+		if ev.Status == billingStatusCredited {
+			return nil
+		}
+		if ev.Status != billingStatusPending {
+			return fmt.Errorf("billing event is %s, not pending", ev.Status)
+		}
+		if ev.AmountMicro <= 0 {
+			return errors.New("billing event has no credit amount")
+		}
+		now := time.Now().UTC()
+		res := tx.Model(&BillingEvent{}).
+			Where("id = ? AND status = ?", ev.ID, billingStatusPending).
+			Updates(map[string]any{"status": billingStatusCredited, "credited_at": now})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return tx.First(&ev, id).Error
+		}
+		credit := tx.Model(&Tenant{}).Where("id = ?", ev.TenantID).
+			UpdateColumn("balance", gorm.Expr("balance + ?", ev.AmountMicro))
+		if credit.Error != nil {
+			return credit.Error
+		}
+		if credit.RowsAffected == 0 {
+			return fmt.Errorf("tenant %d disappeared while approving credit", ev.TenantID)
+		}
+		ev.Status = billingStatusCredited
+		ev.CreditedAt = &now
+		changed = true
+		return nil
+	})
+	return ev, changed, err
+}
+
+// meter charges the tenant for one call: computes cost from token counts and
+// per-model pricing, decrements the balance and appends the ledger row. A call
+// whose actual cost exceeds the remaining balance is still recorded — with
+// CostMicro 0, AttemptedCostMicro set, and ChargeStatus "insufficient" — so it
+// can be reconciled rather than silently looking free.
+func (a *app) meter(t *Tenant, m *ModelConfig, kind string, in, out int64) {
+	attempted := chargeMicro(m, in, out)
 
 	a.mu.Lock()
 	// Atomic conditional decrement (see note above).
 	res := a.db.Model(&Tenant{}).
-		Where("id = ? AND balance >= ?", t.ID, cost).
-		UpdateColumn("balance", gorm.Expr("balance - ?", cost))
+		Where("id = ? AND balance >= ?", t.ID, attempted).
+		UpdateColumn("balance", gorm.Expr("balance - ?", attempted))
 	charged := res.Error == nil && res.RowsAffected > 0
 	chargedCost := int64(0)
+	status := "paid"
 	if charged {
-		chargedCost = cost
+		chargedCost = attempted
+	} else if attempted > 0 {
+		status = "insufficient"
 	}
 	a.db.Create(&UsageRecord{
-		TenantID:     t.ID,
-		Model:        m.ID,
-		Kind:         kind,
-		InputTokens:  in,
-		OutputTokens: out,
-		CostMicro:    chargedCost,
+		TenantID:           t.ID,
+		Model:              m.ID,
+		Kind:               kind,
+		InputTokens:        in,
+		OutputTokens:       out,
+		CostMicro:          chargedCost,
+		AttemptedCostMicro: attempted,
+		ChargeStatus:       status,
 	})
 	a.mu.Unlock()
 
@@ -272,13 +472,17 @@ func (a *app) meter(t *Tenant, m *ModelConfig, kind string, in, out int64) {
 		}
 	} else {
 		log.Printf("[meter] tenant=%d insufficient balance for cost=%d (in=%d out=%d)",
-			t.ID, cost, in, out)
+			t.ID, attempted, in, out)
 	}
 }
 
 func (a *app) tenantBalance(t *Tenant) int64 {
+	return a.tenantBalanceByID(t.ID)
+}
+
+func (a *app) tenantBalanceByID(id uint) int64 {
 	var cur Tenant
-	if err := a.db.First(&cur, t.ID).Error; err != nil {
+	if err := a.db.First(&cur, id).Error; err != nil {
 		return 0
 	}
 	return cur.Balance
@@ -387,8 +591,12 @@ func (a *app) handleChat(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if a.tenantBalance(t) <= 0 {
-		writeErr(w, http.StatusPaymentRequired, "insufficient balance")
+	// Price the known part of the request before spending provider compute.
+	// Input is estimated from the final, prompt-injected messages; output is
+	// reserved when the task configures num_predict, otherwise it is metered
+	// for real after the call and recorded as insufficient if unpaid.
+	if err := a.checkAffordable(t, m, estimateProviderMsgTokens(msgs), reserveOutputTokens(tpl)); err != nil {
+		writeErr(w, http.StatusPaymentRequired, err.Error())
 		return
 	}
 
@@ -564,12 +772,13 @@ func (a *app) handleEmbed(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "input must not be empty")
 		return
 	}
-	if err := a.checkAllotment(t, estimateTokens(inputs...)); err != nil {
+	estIn := estimateTokens(inputs...)
+	if err := a.checkAllotment(t, estIn); err != nil {
 		writeErr(w, http.StatusTooManyRequests, err.Error())
 		return
 	}
-	if a.tenantBalance(t) <= 0 {
-		writeErr(w, http.StatusPaymentRequired, "insufficient balance")
+	if err := a.checkAffordable(t, m, estIn, 0); err != nil {
+		writeErr(w, http.StatusPaymentRequired, err.Error())
 		return
 	}
 	prov, ok := a.providerFor(m.Provider)
@@ -626,7 +835,7 @@ func (a *app) handleTenant(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnauthorized, "invalid tenant key")
 		return
 	}
-	inToks, outToks, cost := a.monthUsage(t)
+	inToks, outToks, cost, attempted, unpaid := a.monthBillingUsage(t)
 	s := a.subscriptionFor(t)
 	var sub *map[string]any
 	if s != nil {
@@ -641,9 +850,11 @@ func (a *app) handleTenant(w http.ResponseWriter, r *http.Request) {
 		"balance_micro": a.tenantBalance(t),
 		"subscription":  sub,
 		"usage_this_month": map[string]any{
-			"input_tokens":  inToks,
-			"output_tokens": outToks,
-			"cost_micro":    cost,
+			"input_tokens":         inToks,
+			"output_tokens":        outToks,
+			"cost_micro":           cost,
+			"attempted_cost_micro": attempted,
+			"unpaid_calls":         unpaid,
 		},
 	})
 }
@@ -656,8 +867,9 @@ func (a *app) handleTopup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct {
-		Key         string `json:"key"`
-		AmountMicro int64  `json:"amount_micro"`
+		Key            string `json:"key"`
+		AmountMicro    int64  `json:"amount_micro"`
+		IdempotencyKey string `json:"idempotency_key"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid body")
@@ -670,6 +882,18 @@ func (a *app) handleTopup(w http.ResponseWriter, r *http.Request) {
 	var t Tenant
 	if err := a.db.Where("key = ?", in.Key).First(&t).Error; err != nil {
 		writeErr(w, http.StatusNotFound, "tenant not found")
+		return
+	}
+	if key := strings.TrimSpace(in.IdempotencyKey); key != "" {
+		ref := fmt.Sprintf("topup:%d:%s", t.ID, key)
+		credited, err := a.creditEvent(&t, ref, billingKindTopup, in.AmountMicro, BillingEvent{Note: "legacy key top-up"})
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"balance_micro": a.tenantBalance(&t), "duplicate": !credited,
+		})
 		return
 	}
 	a.addBalance(&t, in.AmountMicro)
@@ -848,9 +1072,11 @@ type tenantAdminView struct {
 	Subscription   *Subscription `json:"subscription,omitempty"`
 	AllowedOrigins []string      `json:"allowed_origins"`
 	UsageThisMonth struct {
-		InputTokens  int64 `json:"input_tokens"`
-		OutputTokens int64 `json:"output_tokens"`
-		CostMicro    int64 `json:"cost_micro"`
+		InputTokens        int64 `json:"input_tokens"`
+		OutputTokens       int64 `json:"output_tokens"`
+		CostMicro          int64 `json:"cost_micro"`
+		AttemptedCostMicro int64 `json:"attempted_cost_micro"`
+		UnpaidCalls        int64 `json:"unpaid_calls"`
 	} `json:"usage_this_month"`
 	CreatedAt time.Time `json:"created_at"`
 }
@@ -865,10 +1091,12 @@ func (a *app) tenantAdminViewOf(t Tenant) tenantAdminView {
 		CreatedAt:      t.CreatedAt,
 	}
 	v.Subscription = a.subscriptionFor(&t)
-	in, out, cost := a.monthUsage(&t)
+	in, out, cost, attempted, unpaid := a.monthBillingUsage(&t)
 	v.UsageThisMonth.InputTokens = in
 	v.UsageThisMonth.OutputTokens = out
 	v.UsageThisMonth.CostMicro = cost
+	v.UsageThisMonth.AttemptedCostMicro = attempted
+	v.UsageThisMonth.UnpaidCalls = unpaid
 	return v
 }
 
@@ -1013,7 +1241,8 @@ func (a *app) handleTenantTopup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct {
-		AmountMicro int64 `json:"amount_micro"`
+		AmountMicro    int64  `json:"amount_micro"`
+		IdempotencyKey string `json:"idempotency_key"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid body")
@@ -1026,6 +1255,17 @@ func (a *app) handleTenantTopup(w http.ResponseWriter, r *http.Request) {
 	var t Tenant
 	if err := a.db.First(&t, id).Error; err != nil {
 		writeErr(w, http.StatusNotFound, "tenant not found")
+		return
+	}
+	if key := strings.TrimSpace(in.IdempotencyKey); key != "" {
+		ref := fmt.Sprintf("topup:%d:%s", t.ID, key)
+		credited, err := a.creditEvent(&t, ref, billingKindTopup, in.AmountMicro, BillingEvent{Note: "operator top-up"})
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		res := map[string]any{"balance_micro": a.tenantBalance(&t), "duplicate": !credited}
+		writeJSON(w, http.StatusOK, res)
 		return
 	}
 	a.addBalance(&t, in.AmountMicro)
@@ -1229,15 +1469,21 @@ func (a *app) handleTenantModelUsage(w http.ResponseWriter, r *http.Request) {
 	monthStart := time.Now().UTC()
 	monthStart = time.Date(monthStart.Year(), monthStart.Month(), 1, 0, 0, 0, 0, time.UTC)
 	type row struct {
-		Model        string
-		InputTokens  int64
-		OutputTokens int64
-		CostMicro    int64
-		CallCount    int64
+		Model              string
+		InputTokens        int64
+		OutputTokens       int64
+		CostMicro          int64
+		AttemptedCostMicro int64
+		UnpaidCalls        int64
+		CallCount          int64
 	}
 	var rows []row
 	a.db.Model(&UsageRecord{}).
-		Select("model, COALESCE(SUM(input_tokens),0) as input_tokens, COALESCE(SUM(output_tokens),0) as output_tokens, COALESCE(SUM(cost_micro),0) as cost_micro, COUNT(*) as call_count").
+		Select("model, COALESCE(SUM(input_tokens),0) as input_tokens, "+
+			"COALESCE(SUM(output_tokens),0) as output_tokens, COALESCE(SUM(cost_micro),0) as cost_micro, "+
+			"COALESCE(SUM(attempted_cost_micro),0) as attempted_cost_micro, "+
+			"COALESCE(SUM(CASE WHEN charge_status <> 'paid' THEN 1 ELSE 0 END),0) as unpaid_calls, "+
+			"COUNT(*) as call_count").
 		Where("tenant_id = ? AND created_at >= ?", id, monthStart).
 		Group("model").
 		Order("cost_micro DESC").
@@ -1246,11 +1492,13 @@ func (a *app) handleTenantModelUsage(w http.ResponseWriter, r *http.Request) {
 	data := make([]map[string]any, 0, len(rows))
 	for _, row := range rows {
 		data = append(data, map[string]any{
-			"model":         row.Model,
-			"input_tokens":  row.InputTokens,
-			"output_tokens": row.OutputTokens,
-			"cost_micro":    row.CostMicro,
-			"call_count":    row.CallCount,
+			"model":                row.Model,
+			"input_tokens":         row.InputTokens,
+			"output_tokens":        row.OutputTokens,
+			"cost_micro":           row.CostMicro,
+			"attempted_cost_micro": row.AttemptedCostMicro,
+			"unpaid_calls":         row.UnpaidCalls,
+			"call_count":           row.CallCount,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"data": data})
@@ -1454,6 +1702,8 @@ func (a *app) routes() http.Handler {
 	mux.HandleFunc("GET /api/admin/tenants/{id}/key", a.handleGetTenantKey)
 	mux.HandleFunc("GET /api/admin/invoices", a.handleInvoices)
 	mux.HandleFunc("GET /v1/invoice/{ref}", a.handleInvoiceByRef)
+	mux.HandleFunc("GET /api/admin/billing-events", a.handleListBillingEvents)
+	mux.HandleFunc("POST /api/admin/billing-events/{id}/approve", a.handleApproveBillingEvent)
 	mux.HandleFunc("GET /api/admin/tenants/{id}/usage-by-model", a.handleTenantModelUsage)
 	mux.HandleFunc("POST /api/admin/tenants/{id}/webhooks", a.handleRegisterWebhook)
 	mux.HandleFunc("GET /api/admin/tenants/{id}/webhooks", a.handleListTenantWebhooks)
@@ -1670,24 +1920,153 @@ func (a *app) handleAgentEdit(w http.ResponseWriter, r *http.Request) {
 
 func (a *app) handleTenantStatus(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Status      string `json:"status"`
-		Note        string `json:"note"`
-		InvoiceRef  string `json:"invoice_ref"`
-		Transaction string `json:"transaction_id"`
-		AmountMicro int64  `json:"amount_micro"`
-		ProofURL    string `json:"proof_url"`
+		Status         string `json:"status"`
+		Note           string `json:"note"`
+		InvoiceRef     string `json:"invoice_ref"`
+		Transaction    string `json:"transaction_id"`
+		AmountMicro    int64  `json:"amount_micro"`
+		ProofURL       string `json:"proof_url"`
+		TenantKey      string `json:"tenant_key"`
+		TenantID       uint   `json:"tenant_id"`
+		IdempotencyKey string `json:"idempotency_key"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(400)
-		w.Write([]byte(`{"error":"bad body"}`))
+		writeErr(w, http.StatusBadRequest, "bad body")
 		return
 	}
-	log.Printf("[tenant-status] %s: status=%s invoice_ref=%s tx=%s amount_micro=%d proof=%s note=%q",
-		r.RemoteAddr, req.Status, req.InvoiceRef, req.Transaction, req.AmountMicro, req.ProofURL, req.Note)
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(200)
-	w.Write([]byte(`{"ack":"received","invoice_ref":"` + req.InvoiceRef + `"}`))
+
+	// Notifications without a credit amount are just acks (the old behaviour);
+	// they need no tenant resolution or idempotency record.
+	if req.AmountMicro <= 0 {
+		log.Printf("[tenant-status] %s: ack status=%s invoice_ref=%s tx=%s note=%q",
+			r.RemoteAddr, req.Status, req.InvoiceRef, req.Transaction, req.Note)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ack": "received", "invoice_ref": req.InvoiceRef, "status": "ignored",
+		})
+		return
+	}
+
+	// A trusted vendor/payment-processor call (admin key) may credit directly.
+	// A tenant-submitted proof is recorded as pending for operator approval;
+	// otherwise any tenant could credit itself by inventing an amount.
+	trusted := a.adminOK(r)
+	var t *Tenant
+	var err error
+	if trusted {
+		switch {
+		case strings.TrimSpace(req.TenantKey) != "":
+			t = &Tenant{}
+			err = a.db.Where("key = ?", strings.TrimSpace(req.TenantKey)).First(t).Error
+		case req.TenantID != 0:
+			t = &Tenant{}
+			err = a.db.First(t, req.TenantID).Error
+		default:
+			writeErr(w, http.StatusBadRequest, "tenant_key or tenant_id is required with admin key")
+			return
+		}
+		if err != nil {
+			writeErr(w, http.StatusNotFound, "tenant not found")
+			return
+		}
+	} else {
+		t, err = a.tenantFor(r)
+		if err != nil {
+			writeErr(w, http.StatusUnauthorized, "invalid tenant key")
+			return
+		}
+	}
+
+	// Without a stable external reference a retry cannot be deduplicated.
+	base := strings.TrimSpace(req.IdempotencyKey)
+	if base == "" {
+		base = strings.TrimSpace(req.Transaction)
+	}
+	if base == "" {
+		base = strings.TrimSpace(req.InvoiceRef)
+	}
+	if base == "" {
+		writeErr(w, http.StatusBadRequest, "invoice_ref, transaction_id or idempotency_key is required")
+		return
+	}
+	ref := fmt.Sprintf("proof:%d:%s", t.ID, base)
+	extra := BillingEvent{
+		InvoiceRef:    req.InvoiceRef,
+		TransactionID: req.Transaction,
+		ProofURL:      req.ProofURL,
+		Note:          req.Note,
+	}
+
+	paymentStatus := ""
+	if trusted {
+		credited, err := a.creditEvent(t, ref, billingKindProof, req.AmountMicro, extra)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		paymentStatus = billingStatusCredited
+		if !credited {
+			paymentStatus = "duplicate"
+		}
+	} else {
+		recorded, err := a.recordPendingProof(t, ref, req.AmountMicro, extra)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		paymentStatus = billingStatusPending
+		if !recorded {
+			paymentStatus = "duplicate"
+		}
+	}
+
+	log.Printf("[tenant-status] tenant=%d %s: payment_status=%s status=%s invoice_ref=%s tx=%s amount_micro=%d proof=%s note=%q",
+		t.ID, r.RemoteAddr, paymentStatus, req.Status, req.InvoiceRef, req.Transaction,
+		req.AmountMicro, req.ProofURL, req.Note)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ack":         "received",
+		"invoice_ref": req.InvoiceRef,
+		"status":      paymentStatus,
+	})
+}
+
+// handleListBillingEvents lets the operator see tenant-submitted proofs and
+// idempotent top-ups awaiting approval or already credited.
+func (a *app) handleListBillingEvents(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAdmin(w, r) {
+		return
+	}
+	var events []BillingEvent
+	if err := a.db.Order("created_at desc").Limit(200).Find(&events).Error; err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": events})
+}
+
+// handleApproveBillingEvent credits a pending tenant-submitted proof once.
+func (a *app) handleApproveBillingEvent(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAdmin(w, r) {
+		return
+	}
+	id, err := strconv.Atoi(r.PathValue("id"))
+	if err != nil || id == 0 {
+		writeErr(w, http.StatusBadRequest, "invalid id")
+		return
+	}
+	ev, changed, err := a.approveBillingEvent(uint(id))
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			writeErr(w, http.StatusNotFound, "billing event not found")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"event":         ev,
+		"changed":       changed,
+		"balance_micro": a.tenantBalanceByID(ev.TenantID),
+	})
 }
 
 func (a *app) handleInvoices(w http.ResponseWriter, r *http.Request) {

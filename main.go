@@ -43,7 +43,8 @@ func main() {
 	// AutoMigrating, so the operator keeps control of the DDL.
 	if !db.Migrator().HasTable(&Subscription{}) ||
 		!db.Migrator().HasTable(&Tenant{}) ||
-		!db.Migrator().HasTable(&UsageRecord{}) {
+		!db.Migrator().HasTable(&UsageRecord{}) ||
+		!db.Migrator().HasTable(&BillingEvent{}) {
 		log.Fatal("gateway database schema missing — run `make migrate-up` in the smart-dms-vendor repo first")
 	}
 	seed(db)

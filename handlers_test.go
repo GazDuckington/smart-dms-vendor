@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/glebarez/sqlite"
@@ -26,7 +27,7 @@ func testApp(t *testing.T, models []ModelConfig) (*app, *Tenant) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.AutoMigrate(&Subscription{}, &Tenant{}, &UsageRecord{}); err != nil {
+	if err := db.AutoMigrate(&Subscription{}, &Tenant{}, &UsageRecord{}, &BillingEvent{}); err != nil {
 		t.Fatal(err)
 	}
 	sub := Subscription{Name: "Test Plan", MonthlyInputTokens: 1000, MonthlyOutputTokens: 500}
@@ -132,8 +133,188 @@ func TestChatMetersAndPrices(t *testing.T) {
 	}
 	var recs []UsageRecord
 	a.db.Find(&recs)
-	if len(recs) != 1 || recs[0].InputTokens != 10 || recs[0].OutputTokens != 5 || recs[0].CostMicro != 4 {
+	if len(recs) != 1 || recs[0].InputTokens != 10 || recs[0].OutputTokens != 5 ||
+		recs[0].CostMicro != 4 || recs[0].AttemptedCostMicro != 4 || recs[0].ChargeStatus != "paid" {
 		t.Fatalf("ledger = %+v", recs)
+	}
+}
+
+func TestPreflightRejectsUnaffordableInput(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": "reply"}}},
+			"usage":   map[string]any{"prompt_tokens": 10, "completion_tokens": 1, "total_tokens": 11},
+		})
+	}))
+	t.Cleanup(srv.Close)
+
+	a, tenant := testApp(t, []ModelConfig{
+		{ID: "gpt-mini", Kind: "chat", Provider: "openai", Price1MInMicro: 1_000_000},
+	})
+	a.cfg.Providers["openai"] = ProviderConfig{BaseURL: srv.URL, APIKeyEnv: "X"}
+	// One micro left, but the prompt alone reserves ~26 micro.
+	a.db.Model(&Tenant{}).Where("id = ?", tenant.ID).UpdateColumn("balance", 1)
+
+	w := doJSON(t, a.routes(), "POST", "/v1/chat/completions", tenant.Key, map[string]any{
+		"model": "gpt-mini", "task": "rag_chat",
+		"messages": []map[string]string{{"role": "user", "content": strings.Repeat("x", 100)}},
+	})
+	if w.Code != http.StatusPaymentRequired {
+		t.Fatalf("status = %d, want 402 (body=%s)", w.Code, w.Body.String())
+	}
+	if calls != 0 {
+		t.Fatalf("provider called %d times, want 0", calls)
+	}
+	var recs []UsageRecord
+	a.db.Find(&recs)
+	if len(recs) != 0 {
+		t.Fatalf("ledger = %+v, want no row for a rejected call", recs)
+	}
+}
+
+func TestMeterRecordsInsufficientCharge(t *testing.T) {
+	srv := fakeOpenAI(t)
+	a, tenant := testApp(t, []ModelConfig{
+		// No input price so pre-flight passes; 1 micro/output token makes the
+		// real 5-token reply more expensive than the remaining balance.
+		{ID: "gpt-mini", Kind: "chat", Provider: "openai", Price1MOutMicro: 1_000_000},
+	})
+	a.cfg.Providers["openai"] = ProviderConfig{BaseURL: srv.URL, APIKeyEnv: "X"}
+	a.db.Model(&Tenant{}).Where("id = ?", tenant.ID).UpdateColumn("balance", 1)
+
+	w := doJSON(t, a.routes(), "POST", "/v1/chat/completions", tenant.Key, map[string]any{
+		"model": "gpt-mini", "task": "rag_chat",
+		"messages": []map[string]string{{"role": "user", "content": "hi"}},
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body=%s)", w.Code, w.Body.String())
+	}
+	var cur Tenant
+	a.db.First(&cur, tenant.ID)
+	if cur.Balance != 1 {
+		t.Fatalf("balance = %d, want 1", cur.Balance)
+	}
+	var recs []UsageRecord
+	a.db.Find(&recs)
+	if len(recs) != 1 {
+		t.Fatalf("ledger rows = %d, want 1", len(recs))
+	}
+	if recs[0].AttemptedCostMicro != 5 || recs[0].CostMicro != 0 || recs[0].ChargeStatus != "insufficient" {
+		t.Fatalf("ledger = %+v, want attempted=5 cost=0 status=insufficient", recs[0])
+	}
+}
+
+func TestTopupIsIdempotent(t *testing.T) {
+	a, tenant := testApp(t, nil)
+	path := "/api/admin/tenants/" + strconv.Itoa(int(tenant.ID)) + "/topup"
+	body := map[string]any{"amount_micro": 1000, "idempotency_key": "PAY-1"}
+
+	first := doJSON(t, a.routes(), "POST", path, a.adminKey, body)
+	if first.Code != http.StatusOK {
+		t.Fatalf("first topup = %d, body=%s", first.Code, first.Body.String())
+	}
+	second := doJSON(t, a.routes(), "POST", path, a.adminKey, body)
+	if second.Code != http.StatusOK {
+		t.Fatalf("second topup = %d, body=%s", second.Code, second.Body.String())
+	}
+	var res struct {
+		BalanceMicro int64 `json:"balance_micro"`
+		Duplicate    bool  `json:"duplicate"`
+	}
+	if err := json.Unmarshal(second.Body.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	if !res.Duplicate || res.BalanceMicro != 10_001_000 {
+		t.Fatalf("retry result = %+v, want duplicate with balance 10001000", res)
+	}
+	var events []BillingEvent
+	a.db.Find(&events)
+	if len(events) != 1 || events[0].Kind != billingKindTopup || events[0].Status != billingStatusCredited {
+		t.Fatalf("billing events = %+v", events)
+	}
+}
+
+func TestTenantProofPendingThenApprovedOnce(t *testing.T) {
+	a, tenant := testApp(t, nil)
+	r := a.routes()
+	proof := map[string]any{
+		"status": "paid", "invoice_ref": "INV-9", "transaction_id": "TX-9",
+		"amount_micro": 5000, "proof_url": "https://pay.test/INV-9",
+	}
+
+	first := doJSON(t, r, "POST", "/v1/tenant-status", tenant.Key, proof)
+	if first.Code != http.StatusOK {
+		t.Fatalf("first proof = %d, body=%s", first.Code, first.Body.String())
+	}
+	var firstRes struct {
+		Status string `json:"status"`
+	}
+	_ = json.Unmarshal(first.Body.Bytes(), &firstRes)
+	if firstRes.Status != billingStatusPending {
+		t.Fatalf("proof status = %q, want pending", firstRes.Status)
+	}
+
+	second := doJSON(t, r, "POST", "/v1/tenant-status", tenant.Key, proof)
+	var secondRes struct {
+		Status string `json:"status"`
+	}
+	_ = json.Unmarshal(second.Body.Bytes(), &secondRes)
+	if second.Code != http.StatusOK || secondRes.Status != "duplicate" {
+		t.Fatalf("retry = %d %q, want 200 duplicate", second.Code, secondRes.Status)
+	}
+	if got := a.tenantBalanceByID(tenant.ID); got != 10_000_000 {
+		t.Fatalf("balance before approval = %d, want 10000000", got)
+	}
+
+	var ev BillingEvent
+	if err := a.db.Where("external_ref = ?", "proof:"+strconv.Itoa(int(tenant.ID))+":TX-9").First(&ev).Error; err != nil {
+		t.Fatal(err)
+	}
+	approvePath := "/api/admin/billing-events/" + strconv.Itoa(int(ev.ID)) + "/approve"
+	approved := doJSON(t, r, "POST", approvePath, a.adminKey, nil)
+	if approved.Code != http.StatusOK {
+		t.Fatalf("approve = %d, body=%s", approved.Code, approved.Body.String())
+	}
+	var apRes struct {
+		Changed      bool  `json:"changed"`
+		BalanceMicro int64 `json:"balance_micro"`
+	}
+	_ = json.Unmarshal(approved.Body.Bytes(), &apRes)
+	if !apRes.Changed || apRes.BalanceMicro != 10_005_000 {
+		t.Fatalf("approve result = %+v, want changed +5000", apRes)
+	}
+
+	again := doJSON(t, r, "POST", approvePath, a.adminKey, nil)
+	var againRes struct {
+		Changed      bool  `json:"changed"`
+		BalanceMicro int64 `json:"balance_micro"`
+	}
+	_ = json.Unmarshal(again.Body.Bytes(), &againRes)
+	if again.Code != http.StatusOK || againRes.Changed || againRes.BalanceMicro != 10_005_000 {
+		t.Fatalf("second approve = %d %+v, want no-op", again.Code, againRes)
+	}
+}
+
+func TestAdminProofCreditsDirectly(t *testing.T) {
+	a, tenant := testApp(t, nil)
+	w := doJSON(t, a.routes(), "POST", "/v1/tenant-status", a.adminKey, map[string]any{
+		"tenant_key": tenant.Key, "invoice_ref": "INV-ADMIN",
+		"transaction_id": "TX-ADMIN", "amount_micro": 2000,
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("admin proof = %d, body=%s", w.Code, w.Body.String())
+	}
+	var res struct {
+		Status string `json:"status"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &res)
+	if res.Status != billingStatusCredited {
+		t.Fatalf("status = %q, want credited", res.Status)
+	}
+	if got := a.tenantBalanceByID(tenant.ID); got != 10_002_000 {
+		t.Fatalf("balance = %d, want 10002000", got)
 	}
 }
 

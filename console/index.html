@@ -91,8 +91,16 @@
             <button class="act" onclick="loadInvoices()">Refresh usage</button>
           </div>
           <table>
-            <thead><tr><th>Tenant</th><th>Model</th><th>Input tokens</th><th>Output tokens</th><th>Cost (micro)</th><th>Calls</th></tr></thead>
-            <tbody id="invoiceRows"><tr><td colspan="6" class="muted">Click Refresh to load usage.</td></tr></tbody>
+            <thead><tr><th>Tenant</th><th>Model</th><th>Input tokens</th><th>Output tokens</th><th>Charged</th><th>Attempted</th><th>Unpaid calls</th><th>Calls</th></tr></thead>
+            <tbody id="invoiceRows"><tr><td colspan="8" class="muted">Click Refresh to load usage.</td></tr></tbody>
+          </table>
+        </div>
+        <div class="card" style="margin-top:12px">
+          <h2>Billing events</h2>
+          <p class="muted">Tenant-submitted payment proofs wait here. An admin-key submission is credited immediately.</p>
+          <table>
+            <thead><tr><th>Tenant</th><th>Ref</th><th>Invoice</th><th>Transaction</th><th>Amount</th><th>Status</th><th></th></tr></thead>
+            <tbody id="billingEventRows"><tr><td colspan="7" class="muted">Click Refresh to load billing events.</td></tr></tbody>
           </table>
         </div>
       </section>
