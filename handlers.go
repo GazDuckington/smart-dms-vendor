@@ -222,23 +222,10 @@ func (a *app) subscriptionFor(t *Tenant) *Subscription {
 	return &s
 }
 
-// checkAllotment returns a monthly-quota error (surfaced as 429) if charging
-// `in` more input tokens would push the tenant past its subscription class's
-// guaranteed monthly input allotment. Postpaid_overage tenants may exceed the
-// included allotment; reserveSpend enforces prepaid balance or postpaid credit
-// limit instead.
+// checkAllotment is intentionally non-blocking in the AI-credits model.
+// Legacy monthly input/output token allotments are retained for reporting only;
+// prepaid balance and postpaid credit limits are the enforcement gates.
 func (a *app) checkAllotment(t *Tenant, in int64) error {
-	s := a.subscriptionFor(t)
-	if s == nil || s.MonthlyInputTokens <= 0 {
-		return nil
-	}
-	curIn, _, _ := a.monthUsage(t)
-	if curIn+in > s.MonthlyInputTokens {
-		if a.billingMode(t) == billingModePostpaidOverage {
-			return nil
-		}
-		return fmt.Errorf("monthly input token allotment exceeded (%d/%d used)", curIn, s.MonthlyInputTokens)
-	}
 	return nil
 }
 

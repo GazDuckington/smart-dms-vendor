@@ -906,20 +906,20 @@ func TestTenantShowsSubscription(t *testing.T) {
 	}
 }
 
-func TestAllotmentEnforced(t *testing.T) {
+func TestLegacyAllotmentNotEnforced(t *testing.T) {
 	srv := fakeOpenAI(t)
 	a, tenant := testApp(t, []ModelConfig{
 		{ID: "gpt-mini", Kind: "chat", Provider: "openai"},
 	})
 	a.cfg.Providers["openai"] = ProviderConfig{BaseURL: srv.URL, APIKeyEnv: "X"}
-	// Shrink the class input allotment below any realistic request so the gate fires.
+	// AI-credits model: legacy monthly token allotments are reporting-only and must not block.
 	a.db.Model(&Subscription{}).Where("id = ?", *tenant.SubscriptionID).
 		UpdateColumn("monthly_input_tokens", 1)
 	w := doJSON(t, a.routes(), "POST", "/v1/chat/completions", tenant.Key, map[string]any{
 		"model": "gpt-mini", "messages": []map[string]string{{"role": "user", "content": "hello world this is longer than one token"}},
 	})
-	if w.Code != http.StatusTooManyRequests {
-		t.Fatalf("allotment status = %d, want 429 (body=%s)", w.Code, w.Body.String())
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body=%s)", w.Code, w.Body.String())
 	}
 }
 
@@ -1498,11 +1498,11 @@ func TestPostpaidOverageAllowsWithinCreditLimitAndInvoicesOnce(t *testing.T) {
 	if ev.Kind != billingKindDebtSettlement { t.Fatalf("event kind=%s want debt_settlement", ev.Kind) }
 }
 
-func TestPrepaidStillBlocksOverAllotment(t *testing.T) {
+func TestPrepaidIgnoresLegacyTokenAllotment(t *testing.T) {
 	srv := fakeOpenAI(t)
 	a, tenant := testApp(t, []ModelConfig{{ID: "gpt-mini", Kind: "chat", Provider: "openai"}})
 	a.cfg.Providers["openai"] = ProviderConfig{BaseURL: srv.URL, APIKeyEnv: "X"}
 	a.db.Model(&Subscription{}).Where("id = ?", *tenant.SubscriptionID).Update("monthly_input_tokens", 1)
 	w := doJSON(t, a.routes(), "POST", "/v1/chat/completions", tenant.Key, map[string]any{"model": "gpt-mini", "messages": []map[string]string{{"role": "user", "content": "hello world"}}})
-	if w.Code != http.StatusTooManyRequests { t.Fatalf("status=%d body=%s want 429", w.Code, w.Body.String()) }
+	if w.Code != http.StatusOK { t.Fatalf("status=%d body=%s want 200 (legacy allotment should not block AI-credits model)", w.Code, w.Body.String()) }
 }
