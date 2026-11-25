@@ -7,8 +7,8 @@ ALTER TABLE tenants
 
 -- Backfill from legacy micro-USD balance: micro-USD * idr_per_usd = credit micro-units (1 credit = Rp 1).
 UPDATE tenants
-SET balance_token_micro = GREATEST(0, balance_micro) * 16000
-WHERE balance_token_micro = 0 AND balance_micro <> 0;
+SET balance_token_micro = GREATEST(0, balance) * 16000
+WHERE balance_token_micro = 0 AND balance <> 0;
 
 ALTER TABLE subscriptions
   ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL DEFAULT 'IDR',
