@@ -1044,7 +1044,7 @@ func TestConsoleServed(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("console status = %d", w.Code)
 	}
-	if ct := w.Header().Get("Content-Type"); ct != "text/html; charset=utf-8" {
+	if ct := w.Header().Get("Content-Type"); !strings.Contains(ct, "text/html") {
 		t.Fatalf("content-type = %q", ct)
 	}
 	if cc := w.Header().Get("Cache-Control"); cc != "no-store" {
@@ -1052,12 +1052,9 @@ func TestConsoleServed(t *testing.T) {
 	}
 
 	w = httptest.NewRecorder()
-	a.routes().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/vendor.js", nil))
+	a.routes().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/billing-docs.html", nil))
 	if w.Code != http.StatusOK {
-		t.Fatalf("vendor.js status = %d", w.Code)
-	}
-	if cc := w.Header().Get("Cache-Control"); cc != "no-cache" {
-		t.Fatalf("vendor.js cache-control = %q", cc)
+		t.Fatalf("billing-docs status = %d", w.Code)
 	}
 }
 

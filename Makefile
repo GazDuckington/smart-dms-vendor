@@ -38,8 +38,11 @@ MIGRATE_VERSION := v4.19.1
 MIGRATE_BIN     := $(GOBIN_DIR)/migrate
 MIGRATE         := $(MIGRATE_BIN) -path $(MIGRATIONS_DIR) -database "$(DATABASE_URL)"
 
-.PHONY: build up up-db down logs test dev rebuild model-sync \
+.PHONY: build console-build up up-db down logs test dev rebuild model-sync \
         migrate-install migrate-up migrate-down migrate-drop migrate-version migrate-create migrate-force
+
+console-build: ## build vendor console frontend
+	cd console-frontend && (bun install && bun run build)
 
 build:
 	@rm -f ai-gateway

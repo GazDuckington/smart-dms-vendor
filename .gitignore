@@ -1,2 +1,4 @@
 .env
 dms-ai-gateway
+console-frontend/node_modules
+console-frontend/dist

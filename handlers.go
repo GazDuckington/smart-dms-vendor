@@ -1905,21 +1905,20 @@ func (a *app) routes() http.Handler {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
-	// Serve static files from console directory. `no-cache` makes browsers
-	// revalidate (Last-Modified → 304 when unchanged) instead of heuristically
-	// caching an old vendor.js for hours after a gateway rebuild.
-	fs := http.FileServer(http.Dir("console"))
-	static := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "no-cache")
-		fs.ServeHTTP(w, r)
-	})
-	mux.Handle("GET /vendor.css", static)
-	mux.Handle("GET /vendor.js", static)
-	mux.Handle("GET /billing-docs.html", static)
-	// Superadmin console (embedded UI, same-origin).
+	// Superadmin console (embedded Vue SPA dist) and legacy static doc.
+	mux.HandleFunc("GET /billing-docs.html", serveConsole)
+	mux.HandleFunc("GET /assets/", serveConsole)
 	mux.HandleFunc("GET /{$}", serveConsole)
 	mux.HandleFunc("GET /console", serveConsole)
 	mux.HandleFunc("GET /console/", serveConsole)
+	// SPA fallback for any non-API console path.
+	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/v1/") || r.URL.Path == "/healthz" {
+			http.NotFound(w, r)
+			return
+		}
+		serveConsole(w, r)
+	})
 	return a.cors(mux)
 }
 

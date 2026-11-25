@@ -4,12 +4,20 @@
 # API. Owns models, prompt templates, provider keys and the metering ledger.
 # ============================================================================
 
+FROM oven/bun:1 AS frontend
+WORKDIR /app/console-frontend
+COPY console-frontend/package.json console-frontend/bun.lock* ./
+RUN bun install --frozen-lockfile || bun install
+COPY console-frontend/ ./
+RUN bun run build
+
 FROM golang:1.26-alpine AS builder
 WORKDIR /app
 ENV CGO_ENABLED=0 GOOS=linux GOARCH=amd64
 COPY go.mod ./
 RUN go mod download
 COPY . .
+COPY --from=frontend /app/console/dist ./console/dist
 RUN go build -trimpath -ldflags="-s -w" -o ai-gateway .
 
 FROM debian:bookworm-slim
