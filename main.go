@@ -89,25 +89,86 @@ func openDB(dsn string) gorm.Dialector {
 	return sqlite.Open(dsn)
 }
 
-// seed provisions a default subscription class + tenant so a fresh deployment
-// works out of the box. The key/initial balance come from env (provisioned per-
-// customer in the real cloud console; env is the dev/self-managed equivalent).
+// seed provisions recommended AI-credits subscription products and a default
+// tenant for fresh deployments. It also cleans legacy/test products so builds
+// converge on the supported product set.
 func seed(db *gorm.DB) {
-	defaults := []Subscription{
-		{Name: "Dev", BillingMode: "prepaid", Currency: "IDR", MonthlyPriceMicro: 0, IncludedTokenCredits: 0, TokenPackPriceMicro: 0, TokenPackCredits: 0, OveragePriceMicroPerCredit: 0},
-		{Name: "Starter Prepaid", BillingMode: "prepaid", Currency: "IDR", MonthlyPriceMicro: 250000 * 1_000_000, IncludedTokenCredits: 250000, TokenPackPriceMicro: 100000 * 1_000_000, TokenPackCredits: 100000, OveragePriceMicroPerCredit: 1 * 1_000_000},
-		{Name: "Growth Prepaid", BillingMode: "prepaid", Currency: "IDR", MonthlyPriceMicro: 1000000 * 1_000_000, IncludedTokenCredits: 1200000, TokenPackPriceMicro: 250000 * 1_000_000, TokenPackCredits: 300000, OveragePriceMicroPerCredit: 1 * 1_000_000},
-		{Name: "Business Postpaid", BillingMode: "postpaid_overage", Currency: "IDR", MonthlyPriceMicro: 0, IncludedTokenCredits: 0, TokenPackPriceMicro: 0, TokenPackCredits: 0, OveragePriceMicroPerCredit: 1 * 1_000_000, OverageCreditLimitTokenMicro: 5000000 * 1_000_000},
+	recommended := []Subscription{
+		{Name: "Dev", BillingMode: billingModePrepaid, Currency: "IDR", MonthlyPriceMicro: 0, IncludedTokenCredits: 0, TokenPackPriceMicro: 0, TokenPackCredits: 0, OveragePriceMicroPerCredit: 1 * 1_000_000, OverageCreditLimitTokenMicro: 0},
+		{Name: "Prepaid Wallet", BillingMode: billingModePrepaid, Currency: "IDR", MonthlyPriceMicro: 0, IncludedTokenCredits: 0, TokenPackPriceMicro: 100000 * 1_000_000, TokenPackCredits: 100000, OveragePriceMicroPerCredit: 1 * 1_000_000, OverageCreditLimitTokenMicro: 0},
+		{Name: "Postpaid Monthly", BillingMode: billingModePostpaidOverage, Currency: "IDR", MonthlyPriceMicro: 0, IncludedTokenCredits: 0, TokenPackPriceMicro: 0, TokenPackCredits: 0, OveragePriceMicroPerCredit: 1 * 1_000_000, OverageCreditLimitTokenMicro: 5000000 * 1_000_000},
 	}
-	for _, s := range defaults {
+	keep := map[string]bool{}
+	for _, s := range recommended {
+		keep[s.Name] = true
 		var existing Subscription
-		if err := db.Where("name = ?", s.Name).First(&existing).Error; err == nil {
+		err := db.Where("name = ?", s.Name).First(&existing).Error
+		if err != nil {
+			if err2 := db.Create(&s).Error; err2 != nil {
+				log.Printf("seed subscription %s: %v", s.Name, err2)
+			} else {
+				log.Printf("seeded subscription product %q", s.Name)
+			}
 			continue
 		}
-		if err := db.Create(&s).Error; err != nil {
-			log.Printf("seed subscription %s: %v", s.Name, err)
-		} else {
-			log.Printf("seeded default subscription product %q", s.Name)
+		updates := map[string]any{
+			"billing_mode":                      s.BillingMode,
+			"currency":                          s.Currency,
+			"monthly_price_micro":               s.MonthlyPriceMicro,
+			"included_token_credits":            s.IncludedTokenCredits,
+			"token_pack_price_micro":            s.TokenPackPriceMicro,
+			"token_pack_credits":                s.TokenPackCredits,
+			"overage_price_micro_per_credit":    s.OveragePriceMicroPerCredit,
+			"overage_credit_limit_token_micro":  s.OverageCreditLimitTokenMicro,
+			"monthly_input_tokens":              int64(0),
+			"monthly_output_tokens":             int64(0),
+			"monthly_fee_micro":                 int64(0),
+			"overage_credit_limit_micro":        int64(0),
+		}
+		if err := db.Model(&existing).Updates(updates).Error; err != nil {
+			log.Printf("seed subscription update %s: %v", s.Name, err)
+		}
+	}
+
+	// Resolve recommended IDs for tenant remap.
+	var dev, prepaid, postpaid Subscription
+	_ = db.Where("name = ?", "Dev").First(&dev).Error
+	_ = db.Where("name = ?", "Prepaid Wallet").First(&prepaid).Error
+	_ = db.Where("name = ?", "Postpaid Monthly").First(&postpaid).Error
+
+	// Remap tenants on legacy/non-recommended products, then delete old products.
+	var oldSubs []Subscription
+	if err := db.Find(&oldSubs).Error; err == nil {
+		for _, s := range oldSubs {
+			if keep[s.Name] {
+				continue
+			}
+			targetID := prepaid.ID
+			if s.BillingMode == billingModePostpaidOverage && postpaid.ID != 0 {
+				targetID = postpaid.ID
+			} else if dev.ID != 0 && s.Name == "test" {
+				targetID = dev.ID
+			}
+			if targetID != 0 {
+				res := db.Model(&Tenant{}).Where("subscription_id = ?", s.ID).Update("subscription_id", targetID)
+				if res.Error != nil {
+					log.Printf("seed remap tenants from %q: %v", s.Name, res.Error)
+				} else if res.RowsAffected > 0 {
+					log.Printf("seed remapped %d tenant(s) from %q to subscription_id=%d", res.RowsAffected, s.Name, targetID)
+				}
+			}
+			// Delete only when unreferenced; remap above should make it safe.
+			var refs int64
+			db.Model(&Tenant{}).Where("subscription_id = ?", s.ID).Count(&refs)
+			if refs == 0 {
+				if err := db.Delete(&Subscription{}, s.ID).Error; err != nil {
+					log.Printf("seed delete subscription %q: %v", s.Name, err)
+				} else {
+					log.Printf("seed removed legacy subscription product %q", s.Name)
+				}
+			} else {
+				log.Printf("seed kept legacy subscription %q: still referenced by %d tenant(s)", s.Name, refs)
+			}
 		}
 	}
 
@@ -115,10 +176,6 @@ func seed(db *gorm.DB) {
 	db.Model(&Tenant{}).Count(&count)
 	if count > 0 {
 		return
-	}
-	var devSub Subscription
-	if err := db.Where("name = ?", "Dev").First(&devSub).Error; err != nil {
-		db.First(&devSub)
 	}
 	key := genKey()
 	if key == "" {
@@ -131,7 +188,9 @@ func seed(db *gorm.DB) {
 		}
 	}
 	t := Tenant{Name: "Default", Key: key, Balance: balance, BalanceTokenMicro: balance * 16000, Enabled: true}
-	if devSub.ID != 0 { t.SubscriptionID = &devSub.ID }
+	if dev.ID != 0 {
+		t.SubscriptionID = &dev.ID
+	}
 	if err := db.Create(&t).Error; err != nil {
 		log.Fatalf("seed tenant: %v", err)
 	}
