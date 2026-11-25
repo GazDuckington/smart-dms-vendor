@@ -1186,30 +1186,53 @@ func (a *app) handleUpdateSubscription(w http.ResponseWriter, r *http.Request) {
 		updates["monthly_output_tokens"] = *in.MonthlyOutputTokens
 	}
 	if in.MonthlyFeeMicro != nil {
-		if *in.MonthlyFeeMicro < 0 {
-			writeErr(w, http.StatusBadRequest, "monthly_fee_micro cannot be negative")
-			return
-		}
+		if *in.MonthlyFeeMicro < 0 { writeErr(w, http.StatusBadRequest, "monthly_fee_micro cannot be negative"); return }
 		updates["monthly_fee_micro"] = *in.MonthlyFeeMicro
+	}
+	if in.Currency != nil {
+		cur := strings.TrimSpace(strings.ToUpper(*in.Currency))
+		if cur == "" { cur = "IDR" }
+		updates["currency"] = cur
+	}
+	if in.MonthlyPriceMicro != nil {
+		if *in.MonthlyPriceMicro < 0 { writeErr(w, http.StatusBadRequest, "monthly_price_micro cannot be negative"); return }
+		updates["monthly_price_micro"] = *in.MonthlyPriceMicro
+	}
+	if in.IncludedTokenCredits != nil {
+		if *in.IncludedTokenCredits < 0 { writeErr(w, http.StatusBadRequest, "included_token_credits cannot be negative"); return }
+		updates["included_token_credits"] = *in.IncludedTokenCredits
+	}
+	if in.TokenPackPriceMicro != nil {
+		if *in.TokenPackPriceMicro < 0 { writeErr(w, http.StatusBadRequest, "token_pack_price_micro cannot be negative"); return }
+		updates["token_pack_price_micro"] = *in.TokenPackPriceMicro
+	}
+	if in.TokenPackCredits != nil {
+		if *in.TokenPackCredits < 0 { writeErr(w, http.StatusBadRequest, "token_pack_credits cannot be negative"); return }
+		updates["token_pack_credits"] = *in.TokenPackCredits
+	}
+	if in.OveragePriceMicroPerCredit != nil {
+		if *in.OveragePriceMicroPerCredit < 0 { writeErr(w, http.StatusBadRequest, "overage_price_micro_per_credit cannot be negative"); return }
+		updates["overage_price_micro_per_credit"] = *in.OveragePriceMicroPerCredit
+	}
+	if in.TokenPriceMicroPerMillion != nil {
+		if *in.TokenPriceMicroPerMillion < 0 { writeErr(w, http.StatusBadRequest, "token_price_micro_per_million cannot be negative"); return }
+		updates["token_price_micro_per_million"] = *in.TokenPriceMicroPerMillion
 	}
 	if in.OverageCreditLimitMicro != nil { if *in.OverageCreditLimitMicro < 0 { writeErr(w, http.StatusBadRequest, "overage_credit_limit_micro cannot be negative"); return }; updates["overage_credit_limit_micro"] = *in.OverageCreditLimitMicro }
 	if in.OverageCreditLimitTokenMicro != nil { if *in.OverageCreditLimitTokenMicro < 0 { writeErr(w, http.StatusBadRequest, "overage_credit_limit_token_micro cannot be negative"); return }; updates["overage_credit_limit_token_micro"] = *in.OverageCreditLimitTokenMicro }
 	mode := s.BillingMode
 	if in.BillingMode != nil {
 		m, err := normalizeBillingMode(*in.BillingMode)
-		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
-			return
-		}
+		if err != nil { writeErr(w, http.StatusBadRequest, err.Error()); return }
 		mode = m
 		updates["billing_mode"] = m
 	}
 	limit := s.OverageCreditLimitMicro
-	if in.OverageCreditLimitMicro != nil {
-		limit = *in.OverageCreditLimitMicro
-	}
-	if mode == billingModePostpaidOverage && limit <= 0 {
-		writeErr(w, http.StatusBadRequest, "postpaid_overage subscriptions require overage_credit_limit_micro > 0")
+	if in.OverageCreditLimitMicro != nil { limit = *in.OverageCreditLimitMicro }
+	limitToken := s.OverageCreditLimitTokenMicro
+	if in.OverageCreditLimitTokenMicro != nil { limitToken = *in.OverageCreditLimitTokenMicro }
+	if mode == billingModePostpaidOverage && limit <= 0 && limitToken <= 0 {
+		writeErr(w, http.StatusBadRequest, "postpaid_overage subscriptions require an overage credit limit > 0")
 		return
 	}
 	if len(updates) == 0 {
@@ -1250,12 +1273,16 @@ type tenantAdminView struct {
 	Name                    string        `json:"name"`
 	Key                     string        `json:"key,omitempty"`
 	BalanceMicro            int64         `json:"balance_micro"`
+	BalanceTokenMicro       int64         `json:"balance_token_micro"`
 	Enabled                 bool          `json:"enabled"`
 	Subscription            *Subscription `json:"subscription,omitempty"`
 	AllowedOrigins          []string      `json:"allowed_origins"`
 	BillingMode             string        `json:"billing_mode"`
+	Currency                string        `json:"currency"`
 	OverageCreditLimitMicro *int64        `json:"overage_credit_limit_micro,omitempty"`
+	OverageCreditLimitTokenMicro *int64   `json:"overage_credit_limit_token_micro,omitempty"`
 	UnbilledPostpaidMicro   int64         `json:"unbilled_postpaid_micro"`
+	UnbilledPostpaidTokenMicro int64      `json:"unbilled_postpaid_token_micro"`
 	UsageThisMonth          struct {
 		InputTokens        int64 `json:"input_tokens"`
 		OutputTokens       int64 `json:"output_tokens"`
@@ -1270,12 +1297,16 @@ func (a *app) tenantAdminViewOf(t Tenant) tenantAdminView {
 	v := tenantAdminView{
 		ID:                      t.ID,
 		Name:                    t.Name,
-		BalanceMicro:            a.tenantBalance(&t),
+		BalanceMicro:            a.tenantLegacyBalanceMicro(t.ID),
+		BalanceTokenMicro:       a.tenantBalance(&t),
 		Enabled:                 t.Enabled,
 		AllowedOrigins:          t.AllowedOrigins,
 		BillingMode:             a.billingMode(&t),
+		Currency:                "IDR",
 		OverageCreditLimitMicro: t.OverageCreditLimitMicro,
+		OverageCreditLimitTokenMicro: t.OverageCreditLimitTokenMicro,
 		UnbilledPostpaidMicro:   a.unbilledPostpaidMicro(&t),
+		UnbilledPostpaidTokenMicro: a.unbilledPostpaidTokenMicro(&t),
 		CreatedAt:               t.CreatedAt,
 	}
 	v.Subscription = a.subscriptionFor(&t)

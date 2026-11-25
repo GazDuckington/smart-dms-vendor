@@ -120,9 +120,10 @@ async function assignSub(t: Tenant, subId: string) {
 
 async function createSub() {
   if (!newSub.value.name.trim()) return
+  err.value=''; msg.value=''
   const s = newSub.value
-  await adminApi('/api/admin/subscriptions', { method: 'POST', bodyObj: {
-    name: s.name.trim(), billing_mode: s.billing_mode,
+  const body: any = {
+    name: s.name.trim(), billing_mode: s.billing_mode, currency: 'IDR',
     monthly_input_tokens: Number(s.monthly_input_tokens)||0, monthly_output_tokens: Number(s.monthly_output_tokens)||0,
     monthly_price_micro: Math.round((Number(s.monthly_price_rp)||0) * 1_000_000),
     included_token_credits: Number(s.included_token_credits)||0,
@@ -130,15 +131,20 @@ async function createSub() {
     token_pack_credits: Number(s.token_pack_credits)||0,
     overage_price_micro_per_credit: Math.round((Number(s.overage_price_rp_per_credit)||0) * 1_000_000),
     overage_credit_limit_token_micro: Math.round((Number(s.overage_credit_limit)||0) * 1_000_000),
-  }})
-  newSub.value = { name: '', billing_mode: 'prepaid', monthly_input_tokens: 0, monthly_output_tokens: 0, monthly_price_rp: 0, included_token_credits: 0, token_pack_price_rp: 0, token_pack_credits: 0, overage_price_rp_per_credit: 1, overage_credit_limit: 0 }
-  await refreshAll()
+  }
+  try {
+    await adminApi('/api/admin/subscriptions', { method: 'POST', bodyObj: body })
+    newSub.value = { name: '', billing_mode: 'prepaid', monthly_input_tokens: 0, monthly_output_tokens: 0, monthly_price_rp: 0, included_token_credits: 0, token_pack_price_rp: 0, token_pack_credits: 0, overage_price_rp_per_credit: 1, overage_credit_limit: 0 }
+    msg.value='Subscription product created'
+    await refreshAll()
+  } catch(e:any){ err.value=e.message||String(e) }
 }
 async function saveSubEdit() {
   if (!editSub.value) return
+  err.value = ''; msg.value = ''
   const s: any = editSub.value
-  await adminApi(`/api/admin/subscriptions/${s.id}`, { method: 'PUT', bodyObj: {
-    name: s.name, billing_mode: s.billing_mode,
+  const body: any = {
+    name: s.name, billing_mode: s.billing_mode, currency: 'IDR',
     monthly_input_tokens: Number(s.monthly_input_tokens)||0, monthly_output_tokens: Number(s.monthly_output_tokens)||0,
     monthly_price_micro: Math.round((Number(s.monthly_price_rp)||0) * 1_000_000),
     included_token_credits: Number(s.included_token_credits)||0,
@@ -146,8 +152,13 @@ async function saveSubEdit() {
     token_pack_credits: Number(s.token_pack_credits)||0,
     overage_price_micro_per_credit: Math.round((Number(s.overage_price_rp_per_credit)||0) * 1_000_000),
     overage_credit_limit_token_micro: Math.round((Number(s.overage_credit_limit)||0) * 1_000_000),
-  }})
-  editSub.value = null; await refreshAll()
+  }
+  try {
+    await adminApi(`/api/admin/subscriptions/${s.id}`, { method: 'PUT', bodyObj: body })
+    editSub.value = null
+    msg.value = 'Subscription product updated'
+    await refreshAll()
+  } catch (e: any) { err.value = e.message || String(e) }
 }
 async function delSub(s: Subscription) { if (!confirm(`Delete subscription "${s.name}"?`)) return; await adminApi(`/api/admin/subscriptions/${s.id}`, { method: 'DELETE' }); await refreshAll() }
 
@@ -310,15 +321,27 @@ onMounted(() => { if (authed.value) refreshAll() })
       <Card v-if="tab==='subscriptions'">
         <CardHeader><CardTitle>Subscription products</CardTitle><CardDescription>Define prepaid token packages and postpaid monthly-billed plans. Amounts are IDR-first.</CardDescription></CardHeader>
         <CardContent class="space-y-4">
+          <div class="rounded-lg border border-sky-200 bg-sky-50 p-4 text-sm text-sky-950 space-y-2">
+            <div class="font-medium">Pricing & field guide</div>
+            <ul class="list-disc pl-5 space-y-1 text-xs">
+              <li><b>Token credits</b> are the primary balance unit (1 credit = Rp 1 = 1,000,000 micro-units). AI usage debits token credits by converting model USD cost via <code>idr_per_usd</code>.</li>
+              <li><b>Prepaid</b>: tenant buys token packages/proofs; balance is credited only after vendor approval. <b>Postpaid (monthly billed)</b>: usage is allowed up to overage limit, tracked as unbilled overage, and billed at month end.</li>
+              <li><b>Monthly price (Rp)</b>: subscription fee shown to tenant/admin.</li>
+              <li><b>Included token credits</b>: credits included in plan/month (0 = unlimited/no fixed included credit package, depending on business rule).</li>
+              <li><b>Token pack price/credits</b>: prepaid purchase package (e.g. 100,000 credits for Rp 100.000). Only relevant for prepaid package purchases.</li>
+              <li><b>Overage price (Rp/credit)</b>: price per credit when usage exceeds included/prepaid coverage; for postpaid, this drives monthly billed overage amount.</li>
+              <li><b>Overage credit limit (credits)</b>: max unbilled postpaid exposure before blocking. Required for postpaid plans.</li>
+            </ul>
+          </div>
           <div class="grid gap-3 md:grid-cols-4 items-end">
             <div class="space-y-1"><Label>Name</Label><Input v-model="newSub.name" placeholder="Starter Prepaid" /></div>
             <div class="space-y-1"><Label>Billing mode</Label><select v-model="newSub.billing_mode" class="h-10 w-full rounded-md border border-input bg-background px-3 text-sm"><option value="prepaid">Prepaid (token packages)</option><option value="postpaid_overage">Postpaid (monthly billed)</option></select></div>
-            <div class="space-y-1"><Label>Monthly price (Rp)</Label><Input v-model.number="newSub.monthly_price_rp" type="number" min="0" /></div>
-            <div class="space-y-1"><Label>Included token credits</Label><Input v-model.number="newSub.included_token_credits" type="number" min="0" /></div>
-            <div class="space-y-1"><Label>Token pack price (Rp)</Label><Input v-model.number="newSub.token_pack_price_rp" type="number" min="0" /></div>
-            <div class="space-y-1"><Label>Token pack credits</Label><Input v-model.number="newSub.token_pack_credits" type="number" min="0" /></div>
-            <div class="space-y-1"><Label>Overage price (Rp/credit)</Label><Input v-model.number="newSub.overage_price_rp_per_credit" type="number" min="0" /></div>
-            <div class="space-y-1"><Label>Overage credit limit (credits)</Label><Input v-model.number="newSub.overage_credit_limit" type="number" min="0" /></div>
+            <div class="space-y-1"><Label>Monthly price (Rp)</Label><Input v-model.number="newSub.monthly_price_rp" type="number" min="0" /><p class="text-[11px] text-slate-500">Fixed recurring fee in IDR.</p></div>
+            <div class="space-y-1"><Label>Included token credits</Label><Input v-model.number="newSub.included_token_credits" type="number" min="0" /><p class="text-[11px] text-slate-500">Whole credits included per month. 0 means no included credit package.</p></div>
+            <div class="space-y-1"><Label>Token pack price (Rp)</Label><Input v-model.number="newSub.token_pack_price_rp" type="number" min="0" /><p class="text-[11px] text-slate-500">Prepaid pack price in IDR.</p></div>
+            <div class="space-y-1"><Label>Token pack credits</Label><Input v-model.number="newSub.token_pack_credits" type="number" min="0" /><p class="text-[11px] text-slate-500">Credits bought by one prepaid pack.</p></div>
+            <div class="space-y-1"><Label>Overage price (Rp/credit)</Label><Input v-model.number="newSub.overage_price_rp_per_credit" type="number" min="0" /><p class="text-[11px] text-slate-500">Used for overage/postpaid billing per credit.</p></div>
+            <div class="space-y-1"><Label>Overage credit limit (credits)</Label><Input v-model.number="newSub.overage_credit_limit" type="number" min="0" /><p class="text-[11px] text-slate-500">Postpaid max unbilled credits. Required for postpaid.</p></div>
             <div class="md:col-span-4"><Button @click="createSub">Create product</Button></div>
           </div>
           <div class="overflow-x-auto rounded-lg border"><table class="min-w-full text-sm"><thead class="bg-slate-50 text-xs uppercase text-slate-500"><tr><th class="px-3 py-2 text-left">Product</th><th class="px-3 py-2">Mode</th><th class="px-3 py-2">Monthly</th><th class="px-3 py-2">Included</th><th class="px-3 py-2">Token pack</th><th class="px-3 py-2">Overage</th><th class="px-3 py-2 text-right">Actions</th></tr></thead>
@@ -403,15 +426,18 @@ onMounted(() => { if (authed.value) refreshAll() })
 
     <Dialog :open="!!editSub" @update:open="v => !v && (editSub=null)">
       <DialogContent class="max-w-2xl"><DialogHeader><DialogTitle>Edit subscription product</DialogTitle></DialogHeader>
-        <div v-if="editSub" class="grid gap-3 md:grid-cols-2">
-          <div class="space-y-1"><Label>Name</Label><Input v-model="editSub.name" /></div>
-          <div class="space-y-1"><Label>Mode</Label><select v-model="editSub.billing_mode" class="h-10 w-full rounded-md border px-3 text-sm"><option value="prepaid">Prepaid</option><option value="postpaid_overage">Postpaid (monthly billed)</option></select></div>
-          <div class="space-y-1"><Label>Monthly price (Rp)</Label><Input v-model.number="(editSub as any).monthly_price_rp" type="number" /></div>
-          <div class="space-y-1"><Label>Included token credits</Label><Input v-model.number="editSub.included_token_credits" type="number" /></div>
-          <div class="space-y-1"><Label>Token pack price (Rp)</Label><Input v-model.number="(editSub as any).token_pack_price_rp" type="number" /></div>
-          <div class="space-y-1"><Label>Token pack credits</Label><Input v-model.number="editSub.token_pack_credits" type="number" /></div>
-          <div class="space-y-1"><Label>Overage Rp/credit</Label><Input v-model.number="(editSub as any).overage_price_rp_per_credit" type="number" /></div>
-          <div class="space-y-1"><Label>Overage credit limit</Label><Input v-model.number="(editSub as any).overage_credit_limit" type="number" /></div>
+        <div v-if="editSub" class="space-y-3">
+          <div class="rounded-md border border-sky-200 bg-sky-50 p-3 text-xs text-sky-950">IDR-first product: prepaid uses token packs; postpaid bills usage at month end and requires an overage credit limit.</div>
+          <div class="grid gap-3 md:grid-cols-2">
+            <div class="space-y-1"><Label>Name</Label><Input v-model="editSub.name" /></div>
+            <div class="space-y-1"><Label>Mode</Label><select v-model="editSub.billing_mode" class="h-10 w-full rounded-md border px-3 text-sm"><option value="prepaid">Prepaid</option><option value="postpaid_overage">Postpaid (monthly billed)</option></select></div>
+            <div class="space-y-1"><Label>Monthly price (Rp)</Label><Input v-model.number="(editSub as any).monthly_price_rp" type="number" /><p class="text-[11px] text-slate-500">Fixed recurring fee.</p></div>
+            <div class="space-y-1"><Label>Included token credits</Label><Input v-model.number="editSub.included_token_credits" type="number" /><p class="text-[11px] text-slate-500">Whole credits included per month.</p></div>
+            <div class="space-y-1"><Label>Token pack price (Rp)</Label><Input v-model.number="(editSub as any).token_pack_price_rp" type="number" /><p class="text-[11px] text-slate-500">Prepaid pack price.</p></div>
+            <div class="space-y-1"><Label>Token pack credits</Label><Input v-model.number="editSub.token_pack_credits" type="number" /><p class="text-[11px] text-slate-500">Credits in one prepaid pack.</p></div>
+            <div class="space-y-1"><Label>Overage Rp/credit</Label><Input v-model.number="(editSub as any).overage_price_rp_per_credit" type="number" /><p class="text-[11px] text-slate-500">Price per overage/billed credit.</p></div>
+            <div class="space-y-1"><Label>Overage credit limit</Label><Input v-model.number="(editSub as any).overage_credit_limit" type="number" /><p class="text-[11px] text-slate-500">Required for postpaid plans.</p></div>
+          </div>
         </div>
         <DialogFooter><Button variant="outline" @click="editSub=null">Cancel</Button><Button @click="saveSubEdit">Save</Button></DialogFooter>
       </DialogContent>
