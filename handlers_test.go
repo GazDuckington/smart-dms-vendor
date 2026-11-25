@@ -803,11 +803,12 @@ func TestModelsAndTenant(t *testing.T) {
 		t.Fatalf("tenant status = %d", w.Code)
 	}
 	var tv struct {
-		Balance int64 `json:"balance_micro"`
+		BalanceMicro int64 `json:"balance_micro"`
+		BalanceTokenMicro int64 `json:"balance_token_micro"`
 	}
 	_ = json.Unmarshal(w.Body.Bytes(), &tv)
-	if tv.Balance != 160_000_000_000 {
-		t.Fatalf("tenant balance = %d", tv.Balance)
+	if tv.BalanceTokenMicro != 160_000_000_000 {
+		t.Fatalf("tenant balance token micro = %d", tv.BalanceTokenMicro)
 	}
 }
 

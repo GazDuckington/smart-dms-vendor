@@ -594,6 +594,12 @@ func (a *app) tenantBalanceByID(id uint) int64 {
 	return cur.Balance * a.idrPerUSD
 }
 
+func (a *app) tenantLegacyBalanceMicro(id uint) int64 {
+	var cur Tenant
+	if err := a.db.First(&cur, id).Error; err != nil { return 0 }
+	return cur.Balance
+}
+
 // ---------------------------------------------------------------------------
 // /v1/chat/completions
 // ---------------------------------------------------------------------------
@@ -954,27 +960,33 @@ func (a *app) handleTenant(w http.ResponseWriter, r *http.Request) {
 	var sub *map[string]any
 	if s != nil {
 		sub = &map[string]any{
-			"name":                      s.Name,
-			"monthly_input_tokens":      s.MonthlyInputTokens,
-			"monthly_output_tokens":     s.MonthlyOutputTokens,
-			"billing_mode":              s.BillingMode,
-			"overage_credit_limit_micro": s.OverageCreditLimitMicro,
+			"name": s.Name,
+			"monthly_input_tokens": s.MonthlyInputTokens,
+			"monthly_output_tokens": s.MonthlyOutputTokens,
+			"billing_mode": s.BillingMode,
+			"currency": s.Currency,
+			"monthly_price_micro": s.MonthlyPriceMicro,
+			"included_token_credits": s.IncludedTokenCredits,
+			"token_pack_price_micro": s.TokenPackPriceMicro,
+			"token_pack_credits": s.TokenPackCredits,
+			"overage_price_micro_per_credit": s.OveragePriceMicroPerCredit,
+						"overage_credit_limit_micro": s.OverageCreditLimitMicro,
+			"overage_credit_limit_token_micro": s.OverageCreditLimitTokenMicro,
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"name":          t.Name,
-		"balance_micro": a.tenantBalance(t),
-		"subscription":  sub,
-		"billing_mode":  a.billingMode(t),
+		"name": t.Name,
+		"balance_micro": a.tenantLegacyBalanceMicro(t.ID),
+		"balance_token_micro": a.tenantBalance(t),
+		"subscription": sub,
+		"billing_mode": a.billingMode(t),
+		"currency": "IDR",
+		"idr_per_usd": a.idrPerUSD,
 		"unbilled_postpaid_micro": a.unbilledPostpaidMicro(t),
+		"unbilled_postpaid_token_micro": a.unbilledPostpaidTokenMicro(t),
 		"overage_credit_limit_micro": a.overageCreditLimit(t),
-		"usage_this_month": map[string]any{
-			"input_tokens":         inToks,
-			"output_tokens":        outToks,
-			"cost_micro":           cost,
-			"attempted_cost_micro": attempted,
-			"unpaid_calls":         unpaid,
-		},
+		"overage_credit_limit_token_micro": a.overageCreditLimitTokenMicro(t),
+		"usage_this_month": map[string]any{"input_tokens": inToks, "output_tokens": outToks, "cost_micro": cost, "attempted_cost_micro": attempted, "unpaid_calls": unpaid},
 	})
 }
 
@@ -1861,6 +1873,7 @@ func (a *app) routes() http.Handler {
 	mux.HandleFunc("POST /api/admin/topup", a.handleTokenPurchase)
 	mux.HandleFunc("POST /api/admin/token-purchases", a.handleTokenPurchase)
 	mux.HandleFunc("GET /api/admin/subscriptions", a.handleListSubscriptions)
+	mux.HandleFunc("GET /api/subscriptions", a.handleListSubscriptions)
 	mux.HandleFunc("POST /api/admin/subscriptions", a.handleCreateSubscription)
 	mux.HandleFunc("PUT /api/admin/subscriptions/{id}", a.handleUpdateSubscription)
 	mux.HandleFunc("DELETE /api/admin/subscriptions/{id}", a.handleDeleteSubscription)
@@ -2108,6 +2121,7 @@ func (a *app) handleTenantStatus(w http.ResponseWriter, r *http.Request) {
 		InvoiceRef     string `json:"invoice_ref"`
 		Transaction    string `json:"transaction_id"`
 		AmountMicro    int64  `json:"amount_micro"`
+		TokenCredits   int64  `json:"token_credits"`
 		ProofURL       string `json:"proof_url"`
 		IdempotencyKey string `json:"idempotency_key"`
 	}
@@ -2118,14 +2132,14 @@ func (a *app) handleTenantStatus(w http.ResponseWriter, r *http.Request) {
 
 	// Notifications without a credit amount are just acks (the old behaviour);
 	// they need no idempotency record.
-	if req.AmountMicro <= 0 {
+	if req.AmountMicro <= 0 && req.TokenCredits <= 0 {
 		log.Printf("[tenant-status] %s: ack status=%s invoice_ref=%s tx=%s note=%q",
 			r.RemoteAddr, req.Status, req.InvoiceRef, req.Transaction, req.Note)
-		writeJSON(w, http.StatusOK, map[string]any{
-			"ack": "received", "invoice_ref": req.InvoiceRef, "status": "ignored",
-		})
+		writeJSON(w, http.StatusOK, map[string]any{"ack": "received", "invoice_ref": req.InvoiceRef, "status": "ignored"})
 		return
 	}
+	if req.AmountMicro <= 0 && req.TokenCredits > 0 { req.AmountMicro = req.TokenCredits * 1_000_000 / a.idrPerUSD }
+	if req.AmountMicro <= 0 { req.AmountMicro = 1 } // minimal marker; token credits carried in extra
 
 	t, err := a.tenantFor(r)
 	if err != nil {
@@ -2140,12 +2154,9 @@ func (a *app) handleTenantStatus(w http.ResponseWriter, r *http.Request) {
 	// Pending tenant proofs live in their own namespace so a tenant cannot
 	// pre-claim the key a trusted payment notification will later use.
 	ref := fmt.Sprintf("pending:%d:%s", t.ID, base)
-	extra := BillingEvent{
-		InvoiceRef:    req.InvoiceRef,
-		TransactionID: req.Transaction,
-		ProofURL:      req.ProofURL,
-		Note:          req.Note,
-	}
+	tokenCreditsMicro := req.TokenCredits * 1_000_000
+	if tokenCreditsMicro <= 0 && req.AmountMicro > 0 { tokenCreditsMicro = req.AmountMicro * a.idrPerUSD }
+	extra := BillingEvent{InvoiceRef: req.InvoiceRef, TransactionID: req.Transaction, ProofURL: req.ProofURL, Note: req.Note, TokenCreditsMicro: tokenCreditsMicro, Currency: "IDR"}
 	recorded, err := a.recordPendingProof(t, ref, req.AmountMicro, extra)
 	if err != nil {
 		log.Printf("[tenant-status] record proof failed: tenant=%d err=%v", t.ID, err)
@@ -2173,23 +2184,13 @@ func (a *app) handleAdminPaymentProof(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		TenantKey      string `json:"tenant_key"`
-		TenantID       uint   `json:"tenant_id"`
-		InvoiceRef     string `json:"invoice_ref"`
-		Transaction    string `json:"transaction_id"`
-		AmountMicro    int64  `json:"amount_micro"`
-		ProofURL       string `json:"proof_url"`
-		Note           string `json:"note"`
-		IdempotencyKey string `json:"idempotency_key"`
+		TenantKey string `json:"tenant_key"`; TenantID uint `json:"tenant_id"`; InvoiceRef string `json:"invoice_ref"`; Transaction string `json:"transaction_id"`; AmountMicro int64 `json:"amount_micro"`; TokenCredits int64 `json:"token_credits"`; ProofURL string `json:"proof_url"`; Note string `json:"note"`; IdempotencyKey string `json:"idempotency_key"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, "bad body")
-		return
-	}
-	if req.AmountMicro <= 0 {
-		writeErr(w, http.StatusBadRequest, "amount_micro must be positive")
-		return
-	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil { writeErr(w, http.StatusBadRequest, "bad body"); return }
+	tokenCreditsMicro := req.TokenCredits * 1_000_000
+	if tokenCreditsMicro <= 0 && req.AmountMicro > 0 { tokenCreditsMicro = req.AmountMicro * a.idrPerUSD }
+	if req.AmountMicro <= 0 && tokenCreditsMicro > 0 { req.AmountMicro = req.TokenCredits * 1_000_000 / a.idrPerUSD }
+	if req.AmountMicro <= 0 && tokenCreditsMicro <= 0 { writeErr(w, http.StatusBadRequest, "amount_micro or token_credits must be positive"); return }
 	var t *Tenant
 	var err error
 	switch {
@@ -2213,12 +2214,7 @@ func (a *app) handleAdminPaymentProof(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ref := fmt.Sprintf("credit:%d:%s", t.ID, base)
-	extra := BillingEvent{
-		InvoiceRef:    req.InvoiceRef,
-		TransactionID: req.Transaction,
-		ProofURL:      req.ProofURL,
-		Note:          req.Note,
-	}
+	extra := BillingEvent{InvoiceRef: req.InvoiceRef, TransactionID: req.Transaction, ProofURL: req.ProofURL, Note: req.Note, TokenCreditsMicro: tokenCreditsMicro, Currency: "IDR"}
 	credited, err := a.creditEvent(t, ref, billingKindProof, req.AmountMicro, extra)
 	if err != nil {
 		log.Printf("[payment-proof] credit failed: tenant=%d err=%v", t.ID, err)
