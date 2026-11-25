@@ -93,27 +93,22 @@ func openDB(dsn string) gorm.Dialector {
 // works out of the box. The key/initial balance come from env (provisioned per-
 // customer in the real cloud console; env is the dev/self-managed equivalent).
 func seed(db *gorm.DB) {
-	var subs []Subscription
-	db.Find(&subs)
-	if len(subs) == 0 {
-		s := Subscription{Name: "Dev", MonthlyInputTokens: 0, MonthlyOutputTokens: 0}
+	defaults := []Subscription{
+		{Name: "Dev", BillingMode: "prepaid", Currency: "IDR", MonthlyPriceMicro: 0, IncludedTokenCredits: 0, TokenPackPriceMicro: 0, TokenPackCredits: 0, OveragePriceMicroPerCredit: 0},
+		{Name: "Starter Prepaid", BillingMode: "prepaid", Currency: "IDR", MonthlyPriceMicro: 250000 * 1_000_000, IncludedTokenCredits: 250000, TokenPackPriceMicro: 100000 * 1_000_000, TokenPackCredits: 100000, OveragePriceMicroPerCredit: 1 * 1_000_000},
+		{Name: "Growth Prepaid", BillingMode: "prepaid", Currency: "IDR", MonthlyPriceMicro: 1000000 * 1_000_000, IncludedTokenCredits: 1200000, TokenPackPriceMicro: 250000 * 1_000_000, TokenPackCredits: 300000, OveragePriceMicroPerCredit: 1 * 1_000_000},
+		{Name: "Business Postpaid", BillingMode: "postpaid_overage", Currency: "IDR", MonthlyPriceMicro: 0, IncludedTokenCredits: 0, TokenPackPriceMicro: 0, TokenPackCredits: 0, OveragePriceMicroPerCredit: 1 * 1_000_000, OverageCreditLimitTokenMicro: 5000000 * 1_000_000},
+	}
+	for _, s := range defaults {
+		var existing Subscription
+		if err := db.Where("name = ?", s.Name).First(&existing).Error; err == nil {
+			continue
+		}
 		if err := db.Create(&s).Error; err != nil {
-			log.Fatalf("seed subscription Dev: %v", err)
+			log.Printf("seed subscription %s: %v", s.Name, err)
+		} else {
+			log.Printf("seeded default subscription product %q", s.Name)
 		}
-		subs = append(subs, s)
-		for _, cls := range []Subscription{
-			{Name: "Growth", MonthlyInputTokens: 100000000, MonthlyOutputTokens: 40000000},
-			{Name: "Standard", MonthlyInputTokens: 300000000, MonthlyOutputTokens: 120000000},
-			{Name: "Enterprise", MonthlyInputTokens: 1000000000, MonthlyOutputTokens: 500000000},
-		} {
-			if err := db.Create(&cls).Error; err != nil {
-				log.Printf("seed subscription %s: %v", cls.Name, err)
-			} else {
-				subs = append(subs, cls)
-			}
-		}
-		subs = append(subs, s)
-		log.Printf("seeded default subscription class %q (unlimited tokens)", s.Name)
 	}
 
 	var count int64
@@ -121,19 +116,24 @@ func seed(db *gorm.DB) {
 	if count > 0 {
 		return
 	}
+	var devSub Subscription
+	if err := db.Where("name = ?", "Dev").First(&devSub).Error; err != nil {
+		db.First(&devSub)
+	}
 	key := genKey()
 	if key == "" {
 		log.Fatal("could not generate default tenant key")
 	}
-	balance := int64(10_000_000) // $10 default
+	balance := int64(10_000_000) // $10 legacy micro default
 	if v := os.Getenv("GATEWAY_DEFAULT_TENANT_BALANCE_MICRO"); v != "" {
 		if n, err := strconv.ParseInt(v, 10, 64); err == nil {
 			balance = n
 		}
 	}
-	t := Tenant{Name: "Default", Key: key, Balance: balance, Enabled: true, SubscriptionID: &subs[0].ID}
+	t := Tenant{Name: "Default", Key: key, Balance: balance, BalanceTokenMicro: balance * 16000, Enabled: true}
+	if devSub.ID != 0 { t.SubscriptionID = &devSub.ID }
 	if err := db.Create(&t).Error; err != nil {
 		log.Fatalf("seed tenant: %v", err)
 	}
-	log.Printf("seeded default tenant — key=%s balance=%d micro", key, balance)
+	log.Printf("seeded default tenant — key=%s balance=%d usd_micro balance_token_micro=%d", key, balance, t.BalanceTokenMicro)
 }
