@@ -71,19 +71,21 @@
           <h2>Add subscription class</h2>
           <div class="form-row">
             <input id="sName" placeholder="Name (e.g. Pro)">
-            <select id="sMode"><option value="prepaid">Prepaid (allotted/bought only)</option><option value="postpaid_overage">Postpaid overage (bill at month end)</option></select>
-            <input id="sIn" type="number" placeholder="Monthly input tokens (0 = unlimited)" value="0">
-            <input id="sOut" type="number" placeholder="Monthly output tokens (0 = unlimited)" value="0">
-            <input id="sFee" type="number" placeholder="Monthly fee micro-USD" value="0">
+            <select id="sMode"><option value="prepaid">Prepaid (allotted/bought tokens only)</option><option value="postpaid_overage">Postpaid overage / pay-as-you-use</option></select>
+            <select id="sCurrency"><option value="IDR" selected>IDR</option><option value="USD">USD</option></select>
+            <input id="sPrice" type="number" placeholder="Monthly price (micro-currency)" value="0">
+            <input id="sIn" type="number" placeholder="Included input tokens / month (0=unlimited)" value="0">
+            <input id="sOut" type="number" placeholder="Included output tokens / month (0=unlimited)" value="0">
+            <input id="sPack" type="number" placeholder="Token pack price (micro-currency per 1M tokens)" value="0">
             <input id="sOverLimit" type="number" placeholder="Overage credit limit micro-USD" value="0">
             <button class="act" onclick="createSub()">Create</button>
           </div>
-          <p class="muted">Prepaid: tenant can only use allotted/bought tokens (429 on allotment, 402 on balance). Postpaid overage: included allotment is guaranteed; overage is allowed within credit limit and billed at month end.</p>
+          <p class="muted">Prepaid: tenant can only use allotted/bought tokens. Postpaid overage: included monthly tokens are guaranteed; usage above allotment is tracked and billed at month end within credit limit. Prices are shown in IDR/USD for commercial plans; gateway metering ledger remains micro-USD internally.</p>
         </div>
         <div class="card">
           <h2>Subscription classes</h2>
           <table>
-            <thead><tr><th>Class</th><th>Mode</th><th>Input / month</th><th>Output / month</th><th>Overage limit</th><th></th></tr></thead>
+            <thead><tr><th>Class</th><th>Mode</th><th>Price</th><th>Included tokens / mo</th><th>Token pack</th><th>Overage limit</th><th></th></tr></thead>
             <tbody id="subRows"></tbody>
           </table>
         </div>
@@ -163,14 +165,16 @@
       <div class="modal-header"><h2>Edit Subscription</h2><button class="ghost" onclick="closeSubModal()">✕</button></div>
       <div class="form-row">
         <input id="eSubName" placeholder="Class name">
-        <select id="eSubMode"><option value="prepaid">Prepaid</option><option value="postpaid_overage">Postpaid overage</option></select>
-        <input id="eSubIn" type="number" placeholder="Monthly input tokens (0 = unlimited)">
-        <input id="eSubOut" type="number" placeholder="Monthly output tokens (0 = unlimited)">
-        <input id="eSubFee" type="number" placeholder="Monthly fee micro-USD">
-        <input id="eSubOverLimit" type="number" placeholder="Overage credit limit micro-USD">
+        <select id="eSubMode"><option value="prepaid">Prepaid</option><option value="postpaid_overage">Postpaid overage / pay-as-you-use</option></select>
+        <select id="eSubCurrency"><option value="IDR">IDR</option><option value="USD">USD</option></select>
+        <input id="eSubPrice" type="number" placeholder="Monthly price (micro-currency)">
+        <input id="eSubIn" type="number" placeholder="Included input tokens / month (0=unlimited)">
+        <input id="eSubOut" type="number" placeholder="Included output tokens / month (0=unlimited)">
+        <input id="eSubPack" type="number" placeholder="Token pack price (micro-currency / 1M tokens)">
+        <input id="eSubOverLimit" type="number" placeholder="Overage credit limit micro-USD ledger">
         <button class="act" onclick="saveSub()">Save</button>
       </div>
-      <p class="muted">Postpaid overage requires overage credit limit &gt; 0.</p>
+      <p class="muted">Commercial prices are IDR/USD for plans; overage credit limit and metering ledger remain micro-USD internally for model-priced token accounting.</p>
     </div>
   </div>
 

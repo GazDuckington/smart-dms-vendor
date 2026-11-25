@@ -268,6 +268,13 @@ func chargeMicro(m *ModelConfig, in, out int64) int64 {
 	return cost
 }
 
+func (a *app) tokenCreditsMicro(usdMicro int64) int64 {
+	if usdMicro <= 0 { return 0 }
+	c := usdMicro * a.idrPerUSD
+	if c <= 0 { return 1 }
+	return c
+}
+
 func (a *app) billingMode(t *Tenant) string {
 	sub := a.subscriptionFor(t)
 	if sub == nil || strings.TrimSpace(sub.BillingMode) == "" {
@@ -294,16 +301,24 @@ func (a *app) overageCreditLimit(t *Tenant) int64 {
 	return sub.OverageCreditLimitMicro
 }
 
-func (a *app) unbilledPostpaidMicro(t *Tenant) int64 {
+func (a *app) unbilledPostpaidMicro(t *Tenant) int64 { return a.unbilledPostpaidTokenMicro(t) }
+
+func (a *app) unbilledPostpaidTokenMicro(t *Tenant) int64 {
 	var total int64
 	a.db.Model(&UsageRecord{}).
-		Select("COALESCE(SUM(attempted_cost_micro - cost_micro),0)").
+		Select("COALESCE(SUM(CASE WHEN token_credits_micro > 0 THEN token_credits_micro ELSE (attempted_cost_micro - cost_micro) * ?, 0 END),0)", a.idrPerUSD).
 		Where("tenant_id = ? AND charge_status = ? AND billed_invoice_id IS NULL", t.ID, chargeStatusPostpaid).
 		Scan(&total)
-	if total < 0 {
-		return 0
-	}
+	if total < 0 { return 0 }
 	return total
+}
+
+func (a *app) overageCreditLimitTokenMicro(t *Tenant) int64 {
+	if t.OverageCreditLimitTokenMicro != nil && *t.OverageCreditLimitTokenMicro > 0 { return *t.OverageCreditLimitTokenMicro }
+	if sub := a.subscriptionFor(t); sub != nil && sub.OverageCreditLimitTokenMicro > 0 { return sub.OverageCreditLimitTokenMicro }
+	legacy := a.overageCreditLimit(t)
+	if legacy <= 0 { return 0 }
+	return legacy * a.idrPerUSD
 }
 
 // reserveSpend atomically checks the tenant's *available* balance (DB balance
@@ -312,43 +327,28 @@ func (a *app) unbilledPostpaidMicro(t *Tenant) int64 {
 // cover the request but unbilled+in-flight postpaid debt is within the credit
 // limit, the hold is recorded as postpaid. The hold is released by meter().
 func (a *app) reserveSpend(t *Tenant, m *ModelConfig, in, out int64) (uint64, error) {
-	cost := chargeMicro(m, in, out)
-
+	cost := a.tokenCreditsMicro(chargeMicro(m, in, out))
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.reservations == nil {
-		a.reservations = make(map[uint64]spendReservation)
-	}
+	if a.reservations == nil { a.reservations = make(map[uint64]spendReservation) }
 	var heldPrepaid, heldPostpaid int64
 	for _, r := range a.reservations {
-		if r.tenantID != t.ID {
-			continue
-		}
-		if r.source == chargeStatusPostpaid {
-			heldPostpaid += r.cost
-		} else {
-			heldPrepaid += r.cost
-		}
+		if r.tenantID != t.ID { continue }
+		if r.source == chargeStatusPostpaid { heldPostpaid += r.cost } else { heldPrepaid += r.cost }
 	}
 	available := a.tenantBalanceByID(t.ID) - heldPrepaid
-	if available < 0 {
-		available = 0
-	}
-	if available <= 0 && a.billingMode(t) != billingModePostpaidOverage {
-		return 0, errNoBalance
-	}
+	if available < 0 { available = 0 }
+	if available <= 0 && a.billingMode(t) != billingModePostpaidOverage { return 0, errNoBalance }
 	source := "prepaid"
 	if cost > available {
 		if a.billingMode(t) != billingModePostpaidOverage {
-			return 0, fmt.Errorf("insufficient balance: need %d micro, have %d available", cost, available)
+			return 0, fmt.Errorf("insufficient token credits: need %d, have %d available", cost, available)
 		}
-		limit := a.overageCreditLimit(t)
-		unbilled := a.unbilledPostpaidMicro(t)
+		limit := a.overageCreditLimitTokenMicro(t)
+		unbilled := a.unbilledPostpaidTokenMicro(t)
 		if limit <= 0 || unbilled+heldPostpaid+cost > limit {
-			if available <= 0 {
-				return 0, errNoBalance
-			}
-			return 0, fmt.Errorf("insufficient balance/overage credit: need %d micro, prepaid available %d, postpaid limit %d, unbilled %d", cost, available, limit, unbilled+heldPostpaid)
+			if available <= 0 { return 0, errNoBalance }
+			return 0, fmt.Errorf("insufficient token credits/overage limit: need %d, prepaid available %d, postpaid limit %d, unbilled %d", cost, available, limit, unbilled+heldPostpaid)
 		}
 		source = chargeStatusPostpaid
 	}
@@ -414,48 +414,26 @@ var invoiceRefRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{2,127}$`)
 // so retried token purchases, payment notifications and invoice payments cannot credit
 // twice. The caller holds a.mu when it opens that transaction.
 func (a *app) creditEventTx(tx *gorm.DB, tenantID uint, externalRef, kind string, amount int64, extra BillingEvent) (BillingEvent, bool, error) {
-	if strings.TrimSpace(externalRef) == "" {
-		return BillingEvent{}, false, errors.New("missing billing idempotency key")
-	}
-	if amount <= 0 {
-		return BillingEvent{}, false, errors.New("amount_micro must be positive")
-	}
-
+	if strings.TrimSpace(externalRef) == "" { return BillingEvent{}, false, errors.New("missing billing idempotency key") }
+	tokenCredits := extra.TokenCreditsMicro
+	if tokenCredits <= 0 && amount > 0 { tokenCredits = amount * a.idrPerUSD }
+	if amount <= 0 && tokenCredits <= 0 { return BillingEvent{}, false, errors.New("amount_micro or token_credits_micro must be positive") }
 	now := time.Now().UTC()
-	ev := BillingEvent{
-		ExternalRef:   externalRef,
-		TenantID:      tenantID,
-		Kind:          kind,
-		AmountMicro:   amount,
-		Status:        billingStatusCredited,
-		InvoiceRef:    extra.InvoiceRef,
-		TransactionID: extra.TransactionID,
-		ProofURL:      extra.ProofURL,
-		Note:          extra.Note,
-		CreditedAt:    &now,
-	}
-	insert := tx.Clauses(clause.OnConflict{
-		Columns:   []clause.Column{{Name: "external_ref"}},
-		DoNothing: true,
-	}).Create(&ev)
-	if insert.Error != nil {
-		return BillingEvent{}, false, insert.Error
-	}
+	ev := BillingEvent{ExternalRef: externalRef, TenantID: tenantID, Kind: kind, AmountMicro: amount, TokenCreditsMicro: tokenCredits, Currency: extra.Currency, Status: billingStatusCredited, InvoiceRef: extra.InvoiceRef, TransactionID: extra.TransactionID, ProofURL: extra.ProofURL, Note: extra.Note, CreditedAt: &now}
+	if ev.Currency == "" { ev.Currency = "IDR" }
+	insert := tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "external_ref"}}, DoNothing: true}).Create(&ev)
+	if insert.Error != nil { return BillingEvent{}, false, insert.Error }
 	if insert.RowsAffected == 0 {
 		var existing BillingEvent
-		if err := tx.Where("external_ref = ?", externalRef).First(&existing).Error; err != nil {
-			return BillingEvent{}, false, err
-		}
-		return existing, false, nil // already credited; the unique index did its job
+		if err := tx.Where("external_ref = ?", externalRef).First(&existing).Error; err != nil { return BillingEvent{}, false, err }
+		return existing, false, nil
 	}
-	res := tx.Model(&Tenant{}).Where("id = ?", tenantID).
-		UpdateColumn("balance", gorm.Expr("balance + ?", amount))
-	if res.Error != nil {
-		return BillingEvent{}, false, res.Error
-	}
-	if res.RowsAffected == 0 {
-		return BillingEvent{}, false, fmt.Errorf("tenant %d disappeared while crediting", tenantID)
-	}
+	res := tx.Model(&Tenant{}).Where("id = ?", tenantID).Updates(map[string]any{
+		"balance_token_micro": gorm.Expr("CASE WHEN balance_token_micro = 0 AND balance <> 0 THEN balance * ? + ? ELSE balance_token_micro + ? END", a.idrPerUSD, tokenCredits, tokenCredits),
+		"balance": gorm.Expr("balance + ?", amount),
+	})
+	if res.Error != nil { return BillingEvent{}, false, res.Error }
+	if res.RowsAffected == 0 { return BillingEvent{}, false, fmt.Errorf("tenant %d disappeared while crediting", tenantID) }
 	return ev, true, nil
 }
 
@@ -485,17 +463,10 @@ func (a *app) recordPendingProof(t *Tenant, externalRef string, amount int64, ex
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	ev := BillingEvent{
-		ExternalRef:   externalRef,
-		TenantID:      t.ID,
-		Kind:          billingKindProof,
-		AmountMicro:   amount,
-		Status:        billingStatusPending,
-		InvoiceRef:    extra.InvoiceRef,
-		TransactionID: extra.TransactionID,
-		ProofURL:      extra.ProofURL,
-		Note:          extra.Note,
-	}
+	tokenCredits := extra.TokenCreditsMicro
+	if tokenCredits <= 0 && amount > 0 { tokenCredits = amount * a.idrPerUSD }
+	ev := BillingEvent{ExternalRef: externalRef, TenantID: t.ID, Kind: billingKindProof, AmountMicro: amount, TokenCreditsMicro: tokenCredits, Currency: extra.Currency, Status: billingStatusPending, InvoiceRef: extra.InvoiceRef, TransactionID: extra.TransactionID, ProofURL: extra.ProofURL, Note: extra.Note}
+	if ev.Currency == "" { ev.Currency = "IDR" }
 	res := a.db.Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "external_ref"}},
 		DoNothing: true,
@@ -579,79 +550,36 @@ func (a *app) approveBillingEvent(id uint) (BillingEvent, bool, error) {
 // that is not postpaid-authorized and cannot be debited is recorded as
 // insufficient so it can be reconciled rather than silently looking free.
 func (a *app) meter(t *Tenant, m *ModelConfig, kind string, in, out int64, reservationID uint64) {
-	attempted := chargeMicro(m, in, out)
-
+	attemptedUSD := chargeMicro(m, in, out)
+	attemptedCredits := a.tokenCreditsMicro(attemptedUSD)
 	a.mu.Lock()
 	resSource := "prepaid"
-	// Release the pre-flight hold in the same critical section as the debit so
-	// another request cannot see the credit as available before it is charged.
 	if reservationID != 0 {
-		if r, ok := a.reservations[reservationID]; ok {
-			resSource = r.source
-		}
+		if r, ok := a.reservations[reservationID]; ok { resSource = r.source }
 		delete(a.reservations, reservationID)
 	}
-	// Atomic conditional decrement (see note above).
-	res := a.db.Model(&Tenant{}).
-		Where("id = ? AND balance >= ?", t.ID, attempted).
-		UpdateColumn("balance", gorm.Expr("balance - ?", attempted))
+	res := a.db.Model(&Tenant{}).Where("id = ? AND (balance_token_micro >= ? OR (balance_token_micro = 0 AND balance * ? >= ?))", t.ID, attemptedCredits, a.idrPerUSD, attemptedCredits).
+		Updates(map[string]any{"balance_token_micro": gorm.Expr("CASE WHEN balance_token_micro >= ? THEN balance_token_micro - ? WHEN balance_token_micro = 0 AND balance * ? >= ? THEN balance * ? - ? ELSE balance_token_micro END", attemptedCredits, attemptedCredits, a.idrPerUSD, attemptedCredits, a.idrPerUSD, attemptedCredits)})
 	charged := res.Error == nil && res.RowsAffected > 0
-	chargedCost := int64(0)
-	status := chargeStatusPaid
-	bucket := billingBucketPrepaid
+	chargedUSD, chargedCredits := int64(0), int64(0)
+	status, bucket := chargeStatusPaid, billingBucketPrepaid
 	if charged {
-		chargedCost = attempted
-		if sub := a.subscriptionFor(t); sub != nil && sub.MonthlyInputTokens > 0 {
-			curIn, _, _ := a.monthUsage(t)
-			if curIn <= sub.MonthlyInputTokens {
-				bucket = billingBucketIncluded
-			}
-		}
-	} else if attempted > 0 {
+		chargedUSD, chargedCredits = attemptedUSD, attemptedCredits
+	} else if attemptedCredits > 0 {
 		if resSource == chargeStatusPostpaid && a.billingMode(t) == billingModePostpaidOverage {
-			status = chargeStatusPostpaid
-			bucket = billingBucketOverage
+			status, bucket, chargedCredits = chargeStatusPostpaid, billingBucketOverage, attemptedCredits
 		} else {
-			status = chargeStatusInsufficient
-			bucket = billingBucketInsufficient
+			status, bucket = chargeStatusInsufficient, billingBucketInsufficient
 		}
 	}
-	a.db.Create(&UsageRecord{
-		TenantID:           t.ID,
-		Model:              m.ID,
-		Kind:               kind,
-		InputTokens:        in,
-		OutputTokens:       out,
-		CostMicro:          chargedCost,
-		AttemptedCostMicro: attempted,
-		ChargeStatus:       status,
-		BillingBucket:      bucket,
-	})
+	a.db.Create(&UsageRecord{TenantID: t.ID, Model: m.ID, Kind: kind, InputTokens: in, OutputTokens: out, CostMicro: chargedUSD, AttemptedCostMicro: attemptedUSD, TokenCreditsMicro: chargedCredits, ChargeStatus: status, BillingBucket: bucket})
 	a.mu.Unlock()
-
 	if charged {
-		log.Printf("[meter] tenant=%d model=%s kind=%s in=%d out=%d cost_micro=%d",
-			t.ID, m.ID, kind, in, out, chargedCost)
-		// Soft output-allotment check: output tokens are only known after the
-		// call, so we cannot block here. Log when the monthly output cap is
-		// exceeded so the operator can act; the input cap remains the hard gate.
-		if sub := a.subscriptionFor(t); sub != nil && sub.MonthlyOutputTokens > 0 {
-			_, outToks, _ := a.monthUsage(t)
-			if outToks > sub.MonthlyOutputTokens {
-				log.Printf("[meter] tenant=%d exceeded monthly output token allotment (%d/%d)",
-					t.ID, outToks, sub.MonthlyOutputTokens)
-			}
-		}
-		if a.webhooks != nil {
-			newBalance := a.tenantBalance(t)
-			a.webhooks.CheckAndAlert(t, newBalance, 0)
-		}
+		log.Printf("[meter] tenant=%d model=%s kind=%s in=%d out=%d credits_micro=%d usd_micro=%d", t.ID, m.ID, kind, in, out, chargedCredits, chargedUSD)
 	} else if status == chargeStatusPostpaid {
-		log.Printf("[meter] tenant=%d postpaid overage model=%s kind=%s in=%d out=%d attempted=%d",
-			t.ID, m.ID, kind, in, out, attempted)
+		log.Printf("[meter] tenant=%d postpaid overage model=%s credits_micro=%d", t.ID, m.ID, attemptedCredits)
 	} else {
-		log.Printf("[meter] tenant=%d insufficient balance for cost=%d (in=%d out=%d)",
-			t.ID, attempted, in, out)
+		log.Printf("[meter] tenant=%d insufficient token credits for cost=%d", t.ID, attemptedCredits)
 	}
 }
 
@@ -661,10 +589,9 @@ func (a *app) tenantBalance(t *Tenant) int64 {
 
 func (a *app) tenantBalanceByID(id uint) int64 {
 	var cur Tenant
-	if err := a.db.First(&cur, id).Error; err != nil {
-		return 0
-	}
-	return cur.Balance
+	if err := a.db.First(&cur, id).Error; err != nil { return 0 }
+	if cur.BalanceTokenMicro != 0 || cur.Balance == 0 { return cur.BalanceTokenMicro }
+	return cur.Balance * a.idrPerUSD
 }
 
 // ---------------------------------------------------------------------------
@@ -1054,51 +981,31 @@ func (a *app) handleTenant(w http.ResponseWriter, r *http.Request) {
 // handleTokenPurchase is vendor-side token credit replenishment (guarded by the
 // admin key sent as X-API-Key; the superadmin console calls this).
 func (a *app) handleTokenPurchase(w http.ResponseWriter, r *http.Request) {
-	if !a.adminOK(r) {
-		writeErr(w, http.StatusUnauthorized, "invalid admin key")
-		return
-	}
-	var in struct {
-		Key            string `json:"key"`
-		AmountMicro    int64  `json:"amount_micro"`
-		IdempotencyKey string `json:"idempotency_key"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid body")
-		return
-	}
-	if in.AmountMicro <= 0 {
-		writeErr(w, http.StatusBadRequest, "amount_micro must be positive")
-		return
-	}
+	if !a.adminOK(r) { writeErr(w, http.StatusUnauthorized, "invalid admin key"); return }
+	var in struct { Key string `json:"key"`; AmountMicro int64 `json:"amount_micro"`; TokenCredits int64 `json:"token_credits"`; IdempotencyKey string `json:"idempotency_key"` }
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil { writeErr(w, http.StatusBadRequest, "invalid body"); return }
+	tokenCreditsMicro := in.TokenCredits * 1_000_000
+	if tokenCreditsMicro <= 0 && in.AmountMicro > 0 { tokenCreditsMicro = in.AmountMicro * a.idrPerUSD }
+	if tokenCreditsMicro <= 0 { writeErr(w, http.StatusBadRequest, "token_credits or amount_micro must be positive"); return }
 	var t Tenant
-	if err := a.db.Where("key = ?", in.Key).First(&t).Error; err != nil {
-		writeErr(w, http.StatusNotFound, "tenant not found")
-		return
-	}
+	if err := a.db.Where("key = ?", in.Key).First(&t).Error; err != nil { writeErr(w, http.StatusNotFound, "tenant not found"); return }
 	if key := strings.TrimSpace(in.IdempotencyKey); key != "" {
 		ref := fmt.Sprintf("token_purchase:%d:%s", t.ID, key)
-		credited, err := a.creditEvent(&t, ref, billingKindTokenPurchase, in.AmountMicro, BillingEvent{Note: "legacy key token purchase"})
-		if err != nil {
-			log.Printf("[token-purchase] credit failed: tenant=%d err=%v", t.ID, err)
-			writeErr(w, http.StatusInternalServerError, "could not credit token purchase")
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"balance_micro": a.tenantBalance(&t), "duplicate": !credited,
-		})
-		return
+		credited, err := a.creditEvent(&t, ref, billingKindTokenPurchase, in.AmountMicro, BillingEvent{TokenCreditsMicro: tokenCreditsMicro, Currency: "IDR", Note: "legacy key token purchase"})
+		if err != nil { log.Printf("[token-purchase] credit failed: tenant=%d err=%v", t.ID, err); writeErr(w, http.StatusInternalServerError, "could not credit token purchase"); return }
+		writeJSON(w, http.StatusOK, map[string]any{"balance_micro": a.tenantBalance(&t), "balance_token_micro": a.tenantBalance(&t), "duplicate": !credited}); return
 	}
-	a.addBalance(&t, in.AmountMicro)
-	writeJSON(w, http.StatusOK, map[string]any{"balance_micro": a.tenantBalance(&t)})
+	a.addBalance(&t, in.AmountMicro, tokenCreditsMicro)
+	writeJSON(w, http.StatusOK, map[string]any{"balance_micro": a.tenantBalance(&t), "balance_token_micro": a.tenantBalance(&t)})
 }
 
-// addBalance atomically adds micro to a tenant's balance.
-func (a *app) addBalance(t *Tenant, delta int64) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.db.Model(&Tenant{}).Where("id = ?", t.ID).
-		UpdateColumn("balance", gorm.Expr("balance + ?", delta))
+func (a *app) addBalance(t *Tenant, amountMicro, tokenCreditsMicro int64) {
+	a.mu.Lock(); defer a.mu.Unlock()
+	if tokenCreditsMicro <= 0 && amountMicro > 0 { tokenCreditsMicro = amountMicro * a.idrPerUSD }
+	a.db.Model(&Tenant{}).Where("id = ?", t.ID).Updates(map[string]any{
+		"balance": gorm.Expr("balance + ?", amountMicro),
+		"balance_token_micro": gorm.Expr("CASE WHEN balance_token_micro = 0 AND balance <> 0 THEN balance * ? + ? ELSE balance_token_micro + ? END", a.idrPerUSD, tokenCreditsMicro, tokenCreditsMicro),
+	})
 }
 
 // ---------------------------------------------------------------------------
@@ -1220,12 +1127,20 @@ func (a *app) handleUpdateSubscription(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct {
-		Name                    *string `json:"name"`
-		MonthlyInputTokens      *int64  `json:"monthly_input_tokens"`
-		MonthlyOutputTokens     *int64  `json:"monthly_output_tokens"`
-		BillingMode             *string `json:"billing_mode"`
-		MonthlyFeeMicro         *int64  `json:"monthly_fee_micro"`
-		OverageCreditLimitMicro *int64  `json:"overage_credit_limit_micro"`
+		Name *string `json:"name"`
+		MonthlyInputTokens *int64 `json:"monthly_input_tokens"`
+		MonthlyOutputTokens *int64 `json:"monthly_output_tokens"`
+		BillingMode *string `json:"billing_mode"`
+		Currency *string `json:"currency"`
+		MonthlyPriceMicro *int64 `json:"monthly_price_micro"`
+		IncludedTokenCredits *int64 `json:"included_token_credits"`
+		TokenPackPriceMicro *int64 `json:"token_pack_price_micro"`
+		TokenPackCredits *int64 `json:"token_pack_credits"`
+		OveragePriceMicroPerCredit *int64 `json:"overage_price_micro_per_credit"`
+		TokenPriceMicroPerMillion *int64 `json:"token_price_micro_per_million"`
+		MonthlyFeeMicro *int64 `json:"monthly_fee_micro"`
+		OverageCreditLimitMicro *int64 `json:"overage_credit_limit_micro"`
+		OverageCreditLimitTokenMicro *int64 `json:"overage_credit_limit_token_micro"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid body")
@@ -1265,13 +1180,8 @@ func (a *app) handleUpdateSubscription(w http.ResponseWriter, r *http.Request) {
 		}
 		updates["monthly_fee_micro"] = *in.MonthlyFeeMicro
 	}
-	if in.OverageCreditLimitMicro != nil {
-		if *in.OverageCreditLimitMicro < 0 {
-			writeErr(w, http.StatusBadRequest, "overage_credit_limit_micro cannot be negative")
-			return
-		}
-		updates["overage_credit_limit_micro"] = *in.OverageCreditLimitMicro
-	}
+	if in.OverageCreditLimitMicro != nil { if *in.OverageCreditLimitMicro < 0 { writeErr(w, http.StatusBadRequest, "overage_credit_limit_micro cannot be negative"); return }; updates["overage_credit_limit_micro"] = *in.OverageCreditLimitMicro }
+	if in.OverageCreditLimitTokenMicro != nil { if *in.OverageCreditLimitTokenMicro < 0 { writeErr(w, http.StatusBadRequest, "overage_credit_limit_token_micro cannot be negative"); return }; updates["overage_credit_limit_token_micro"] = *in.OverageCreditLimitTokenMicro }
 	mode := s.BillingMode
 	if in.BillingMode != nil {
 		m, err := normalizeBillingMode(*in.BillingMode)
@@ -1508,16 +1418,13 @@ func (a *app) handleTenantTokenPurchase(w http.ResponseWriter, r *http.Request) 
 	}
 	var in struct {
 		AmountMicro    int64  `json:"amount_micro"`
+		TokenCredits   int64  `json:"token_credits"`
 		IdempotencyKey string `json:"idempotency_key"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid body")
-		return
-	}
-	if in.AmountMicro <= 0 {
-		writeErr(w, http.StatusBadRequest, "amount_micro must be positive")
-		return
-	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil { writeErr(w, http.StatusBadRequest, "invalid body"); return }
+	tokenCreditsMicro := in.TokenCredits * 1_000_000
+	if tokenCreditsMicro <= 0 && in.AmountMicro > 0 { tokenCreditsMicro = in.AmountMicro * a.idrPerUSD }
+	if tokenCreditsMicro <= 0 { writeErr(w, http.StatusBadRequest, "token_credits or amount_micro must be positive"); return }
 	var t Tenant
 	if err := a.db.First(&t, id).Error; err != nil {
 		writeErr(w, http.StatusNotFound, "tenant not found")
@@ -1525,18 +1432,13 @@ func (a *app) handleTenantTokenPurchase(w http.ResponseWriter, r *http.Request) 
 	}
 	if key := strings.TrimSpace(in.IdempotencyKey); key != "" {
 		ref := fmt.Sprintf("token_purchase:%d:%s", t.ID, key)
-		credited, err := a.creditEvent(&t, ref, billingKindTokenPurchase, in.AmountMicro, BillingEvent{Note: "operator token purchase"})
-		if err != nil {
-			log.Printf("[token-purchase] credit failed: tenant=%d err=%v", t.ID, err)
-			writeErr(w, http.StatusInternalServerError, "could not credit token purchase")
-			return
-		}
-		res := map[string]any{"balance_micro": a.tenantBalance(&t), "duplicate": !credited}
-		writeJSON(w, http.StatusOK, res)
+		credited, err := a.creditEvent(&t, ref, billingKindTokenPurchase, in.AmountMicro, BillingEvent{TokenCreditsMicro: tokenCreditsMicro, Currency: "IDR", Note: "operator token purchase"})
+		if err != nil { log.Printf("[token-purchase] credit failed: tenant=%d err=%v", t.ID, err); writeErr(w, http.StatusInternalServerError, "could not credit token purchase"); return }
+		writeJSON(w, http.StatusOK, map[string]any{"balance_micro": a.tenantBalance(&t), "balance_token_micro": a.tenantBalance(&t), "duplicate": !credited})
 		return
 	}
-	a.addBalance(&t, in.AmountMicro)
-	writeJSON(w, http.StatusOK, map[string]any{"balance_micro": a.tenantBalance(&t)})
+	a.addBalance(&t, in.AmountMicro, tokenCreditsMicro)
+	writeJSON(w, http.StatusOK, map[string]any{"balance_micro": a.tenantBalance(&t), "balance_token_micro": a.tenantBalance(&t)})
 }
 
 // handleTenantRegenerateKey rotates a tenant's API key. The new key is returned
@@ -2683,44 +2585,18 @@ func (a *app) handleCreateInvoice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rate := req.ExchangeRate
-	if currency == invoiceCurrencyIDR && rate == 0 {
-		rate = a.idrPerUSD
-	}
+	if currency == invoiceCurrencyIDR && rate == 0 { rate = a.idrPerUSD }
 	credit, effectiveRate, err := invoiceCreditAmount(amount, currency, rate)
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
+	if err != nil { writeErr(w, http.StatusBadRequest, err.Error()); return }
+	tokenCreditsMicro := credit * a.idrPerUSD
+	if currency == invoiceCurrencyIDR { tokenCreditsMicro = amount } // 1 IDR micro = 1 credit micro
 	for _, d := range []string{req.PeriodStart, req.PeriodEnd, req.DueDate} {
-		if !validInvoiceDate(d) {
-			writeErr(w, http.StatusBadRequest, "dates must be YYYY-MM-DD")
-			return
-		}
+		if !validInvoiceDate(d) { writeErr(w, http.StatusBadRequest, "dates must be YYYY-MM-DD"); return }
 	}
-	if req.PeriodStart != "" && req.PeriodEnd != "" && req.PeriodStart > req.PeriodEnd {
-		writeErr(w, http.StatusBadRequest, "period_start must not be after period_end")
-		return
-	}
+	if req.PeriodStart != "" && req.PeriodEnd != "" && req.PeriodStart > req.PeriodEnd { writeErr(w, http.StatusBadRequest, "period_start must not be after period_end"); return }
 	var existing Invoice
-	if a.db.Where("ref = ?", ref).First(&existing).Error == nil {
-		writeErr(w, http.StatusConflict, "invoice ref already exists")
-		return
-	}
-	inv := Invoice{
-		Ref:               ref,
-		TenantID:          t.ID,
-		Status:            invoiceStatusDraft,
-		Kind:              invoiceKindManual,
-		Currency:          currency,
-		AmountMicro:       amount,
-		ExchangeRate:      effectiveRate,
-		CreditAmountMicro: credit,
-		PeriodStart:       strings.TrimSpace(req.PeriodStart),
-		PeriodEnd:         strings.TrimSpace(req.PeriodEnd),
-		DueDate:           strings.TrimSpace(req.DueDate),
-		Lines:             lines,
-		Note:              strings.TrimSpace(req.Note),
-	}
+	if a.db.Where("ref = ?", ref).First(&existing).Error == nil { writeErr(w, http.StatusConflict, "invoice ref already exists"); return }
+	inv := Invoice{Ref: ref, TenantID: t.ID, Status: invoiceStatusDraft, Kind: invoiceKindManual, Currency: currency, AmountMicro: amount, ExchangeRate: effectiveRate, CreditAmountMicro: credit, TokenCreditsMicro: tokenCreditsMicro, PeriodStart: strings.TrimSpace(req.PeriodStart), PeriodEnd: strings.TrimSpace(req.PeriodEnd), DueDate: strings.TrimSpace(req.DueDate), Lines: lines, Note: strings.TrimSpace(req.Note)}
 	if err := a.db.Create(&inv).Error; err != nil {
 		log.Printf("[invoices] create failed: ref=%s err=%v", ref, err)
 		writeErr(w, http.StatusInternalServerError, "could not create invoice")
@@ -2849,18 +2725,8 @@ func (a *app) handleVoidInvoice(w http.ResponseWriter, r *http.Request) {
 
 func (a *app) settleEventTx(tx *gorm.DB, tenantID uint, externalRef, kind string, amount int64, extra BillingEvent) (BillingEvent, bool, error) {
 	now := time.Now().UTC()
-	ev := BillingEvent{
-		TenantID:      tenantID,
-		ExternalRef:   externalRef,
-		Kind:          kind,
-		AmountMicro:   amount,
-		Status:        billingStatusCredited,
-		InvoiceRef:    extra.InvoiceRef,
-		TransactionID: extra.TransactionID,
-		ProofURL:      extra.ProofURL,
-		Note:          extra.Note,
-		CreditedAt:    &now,
-	}
+	ev := BillingEvent{TenantID: tenantID, ExternalRef: externalRef, Kind: kind, AmountMicro: amount, TokenCreditsMicro: extra.TokenCreditsMicro, Currency: extra.Currency, Status: billingStatusCredited, InvoiceRef: extra.InvoiceRef, TransactionID: extra.TransactionID, ProofURL: extra.ProofURL, Note: extra.Note, CreditedAt: &now}
+	if ev.Currency == "" { ev.Currency = "IDR" }
 	ins := tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "external_ref"}}, DoNothing: true}).Create(&ev)
 	if ins.Error != nil {
 		return BillingEvent{}, false, ins.Error
@@ -2908,23 +2774,15 @@ func (a *app) markInvoicePaid(ref, transactionID, proofURL, note string) (Invoic
 			return err
 		}
 		externalRef := fmt.Sprintf("credit:%d:invoice:%s", inv.TenantID, inv.Ref)
-		extra := BillingEvent{
-			InvoiceRef:    inv.Ref,
-			TransactionID: txID,
-			ProofURL:      strings.TrimSpace(proofURL),
-			Note:          invoiceAuditNote(strings.TrimSpace(note), inv),
-		}
+		extra := BillingEvent{InvoiceRef: inv.Ref, TransactionID: txID, ProofURL: strings.TrimSpace(proofURL), Note: invoiceAuditNote(strings.TrimSpace(note), inv), TokenCreditsMicro: inv.TokenCreditsMicro, Currency: inv.Currency}
 		var ev BillingEvent
 		var fresh bool
 		var err error
 		if inv.Kind == invoiceKindOverage {
 			amt := inv.SettlementAmountMicro
-			if amt <= 0 {
-				amt = inv.CreditAmountMicro
-			}
-			if amt <= 0 {
-				amt = inv.AmountMicro
-			}
+			if amt <= 0 { amt = inv.CreditAmountMicro }
+			if amt <= 0 { amt = inv.AmountMicro }
+			if extra.TokenCreditsMicro <= 0 { extra.TokenCreditsMicro = amt * a.idrPerUSD }
 			ev, fresh, err = a.settleEventTx(tx, inv.TenantID, externalRef, billingKindDebtSettlement, amt, extra)
 		} else {
 			ev, fresh, err = a.creditEventTx(tx, inv.TenantID, externalRef, billingKindInvoice, inv.CreditAmountMicro, extra)
@@ -3038,21 +2896,11 @@ func (a *app) generateOverageInvoiceForTenant(tenant Tenant, period time.Time) (
 			return err
 		}
 
-		inv := Invoice{
-			Ref:                   ref,
-			TenantID:              tenant.ID,
-			Status:                invoiceStatusDraft,
-			Kind:                  invoiceKindOverage,
-			Currency:              invoiceCurrencyUSD,
-			AmountMicro:           total,
-			ExchangeRate:          1,
-			CreditAmountMicro:     0,
-			SettlementAmountMicro: total,
-			PeriodStart:           start.Format("2006-01-02"),
-			PeriodEnd:             end.AddDate(0, 0, -1).Format("2006-01-02"),
-			Lines:                 lines,
-			Note:                  fmt.Sprintf("Postpaid token overage for %s", periodKey),
-		}
+		var creditSum int64
+		tx.Model(&UsageRecord{}).Where("tenant_id = ? AND charge_status = ? AND billed_invoice_id IS NULL AND created_at >= ? AND created_at < ?", tenant.ID, chargeStatusPostpaid, start, end).Select("COALESCE(SUM(token_credits_micro),0)").Scan(&creditSum)
+		if creditSum <= 0 { creditSum = total * a.idrPerUSD }
+		for i := range lines { lines[i].UnitAmountMicro = lines[i].UnitAmountMicro * a.idrPerUSD; lines[i].AmountMicro = lines[i].AmountMicro * a.idrPerUSD }
+		inv := Invoice{Ref: ref, TenantID: tenant.ID, Status: invoiceStatusDraft, Kind: invoiceKindOverage, Currency: invoiceCurrencyIDR, AmountMicro: creditSum, ExchangeRate: a.idrPerUSD, CreditAmountMicro: 0, TokenCreditsMicro: creditSum, SettlementAmountMicro: creditSum, PeriodStart: start.Format("2006-01-02"), PeriodEnd: end.AddDate(0, 0, -1).Format("2006-01-02"), Lines: lines, Note: fmt.Sprintf("Postpaid token overage for %s", periodKey)}
 		if err := tx.Create(&inv).Error; err != nil {
 			return err
 		}

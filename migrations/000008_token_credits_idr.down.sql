@@ -1,0 +1,13 @@
+ALTER TABLE usage_records DROP COLUMN IF EXISTS token_credits_micro;
+ALTER TABLE invoices DROP COLUMN IF EXISTS token_credits_micro;
+ALTER TABLE billing_events DROP COLUMN IF EXISTS currency;
+ALTER TABLE billing_events DROP COLUMN IF EXISTS token_credits_micro;
+ALTER TABLE subscriptions DROP COLUMN IF EXISTS overage_credit_limit_token_micro;
+ALTER TABLE subscriptions DROP COLUMN IF EXISTS overage_price_micro_per_credit;
+ALTER TABLE subscriptions DROP COLUMN IF EXISTS token_pack_credits;
+ALTER TABLE subscriptions DROP COLUMN IF EXISTS token_pack_price_micro;
+ALTER TABLE subscriptions DROP COLUMN IF EXISTS included_token_credits;
+ALTER TABLE subscriptions DROP COLUMN IF EXISTS monthly_price_micro;
+ALTER TABLE subscriptions DROP COLUMN IF EXISTS currency;
+ALTER TABLE tenants DROP COLUMN IF EXISTS overage_credit_limit_token_micro;
+ALTER TABLE tenants DROP COLUMN IF EXISTS balance_token_micro;

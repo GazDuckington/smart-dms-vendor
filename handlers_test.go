@@ -129,9 +129,9 @@ func TestChatMetersAndPrices(t *testing.T) {
 	}
 	var cur Tenant
 	a.db.First(&cur, tenant.ID)
-	want := int64(10_000_000 - 4)
-	if cur.Balance != want {
-		t.Fatalf("balance = %d, want %d", cur.Balance, want)
+	want := int64(160_000_000_000 - 64_000)
+	if cur.BalanceTokenMicro != want {
+		t.Fatalf("balance = %d, want %d", cur.BalanceTokenMicro, want)
 	}
 	var recs []UsageRecord
 	a.db.Find(&recs)
@@ -282,8 +282,8 @@ func TestTokenPurchaseIsIdempotent(t *testing.T) {
 	if err := json.Unmarshal(second.Body.Bytes(), &res); err != nil {
 		t.Fatal(err)
 	}
-	if !res.Duplicate || res.BalanceMicro != 10_001_000 {
-		t.Fatalf("retry result = %+v, want duplicate with balance 10001000", res)
+	if !res.Duplicate || res.BalanceMicro != 160_016_000_000 {
+		t.Fatalf("retry result = %+v, want duplicate with balance 160016000000", res)
 	}
 	var events []BillingEvent
 	a.db.Find(&events)
@@ -320,8 +320,8 @@ func TestTenantProofPendingThenApprovedOnce(t *testing.T) {
 	if second.Code != http.StatusOK || secondRes.Status != "duplicate" {
 		t.Fatalf("retry = %d %q, want 200 duplicate", second.Code, secondRes.Status)
 	}
-	if got := a.tenantBalanceByID(tenant.ID); got != 10_000_000 {
-		t.Fatalf("balance before approval = %d, want 10000000", got)
+	if got := a.tenantBalanceByID(tenant.ID); got != 160_000_000_000 {
+		t.Fatalf("balance before approval = %d, want 160000000000", got)
 	}
 
 	var ev BillingEvent
@@ -338,7 +338,7 @@ func TestTenantProofPendingThenApprovedOnce(t *testing.T) {
 		BalanceMicro int64 `json:"balance_micro"`
 	}
 	_ = json.Unmarshal(approved.Body.Bytes(), &apRes)
-	if !apRes.Changed || apRes.BalanceMicro != 10_005_000 {
+	if !apRes.Changed || apRes.BalanceMicro != 160_080_000_000 {
 		t.Fatalf("approve result = %+v, want changed +5000", apRes)
 	}
 
@@ -348,7 +348,7 @@ func TestTenantProofPendingThenApprovedOnce(t *testing.T) {
 		BalanceMicro int64 `json:"balance_micro"`
 	}
 	_ = json.Unmarshal(again.Body.Bytes(), &againRes)
-	if again.Code != http.StatusOK || againRes.Changed || againRes.BalanceMicro != 10_005_000 {
+	if again.Code != http.StatusOK || againRes.Changed || againRes.BalanceMicro != 160_080_000_000 {
 		t.Fatalf("second approve = %d %+v, want no-op", again.Code, againRes)
 	}
 }
@@ -378,8 +378,8 @@ func TestAdminProofCreditsDirectly(t *testing.T) {
 	if res.Status != billingStatusCredited {
 		t.Fatalf("status = %q, want credited", res.Status)
 	}
-	if got := a.tenantBalanceByID(tenant.ID); got != 10_002_000 {
-		t.Fatalf("balance = %d, want 10002000", got)
+	if got := a.tenantBalanceByID(tenant.ID); got != 160_032_000_000 {
+		t.Fatalf("balance = %d, want 160032000000", got)
 	}
 }
 
@@ -411,8 +411,8 @@ func TestTenantProofCannotPoisonAdminCreditKey(t *testing.T) {
 	if res.Status != billingStatusCredited {
 		t.Fatalf("status = %q, want credited (shared ref %v)", res.Status, shared)
 	}
-	if got := a.tenantBalanceByID(tenant.ID); got != 10_002_000 {
-		t.Fatalf("balance = %d, want 10002000", got)
+	if got := a.tenantBalanceByID(tenant.ID); got != 160_032_000_000 {
+		t.Fatalf("balance = %d, want 160032000000", got)
 	}
 	var events []BillingEvent
 	a.db.Order("id").Find(&events)
@@ -429,8 +429,8 @@ func TestTenantProofCannotPoisonAdminCreditKey(t *testing.T) {
 	if approve.Code != http.StatusConflict {
 		t.Fatalf("stale approval = %d, want 409 (body=%s)", approve.Code, approve.Body.String())
 	}
-	if got := a.tenantBalanceByID(tenant.ID); got != 10_002_000 {
-		t.Fatalf("balance after stale approval = %d, want 10002000", got)
+	if got := a.tenantBalanceByID(tenant.ID); got != 160_032_000_000 {
+		t.Fatalf("balance after stale approval = %d, want 160032000000", got)
 	}
 }
 
@@ -489,7 +489,7 @@ func TestManualInvoiceLifecycle(t *testing.T) {
 	if w := doJSON(t, r, "POST", "/api/admin/invoices/"+voidRef+"/mark-paid", a.adminKey, nil); w.Code != http.StatusConflict {
 		t.Fatalf("mark void invoice paid = %d, want 409 (body=%s)", w.Code, w.Body.String())
 	}
-	if got := a.tenantBalanceByID(tenant.ID); got != 10_000_000 {
+	if got := a.tenantBalanceByID(tenant.ID); got != 160_000_000_000 {
 		t.Fatalf("balance after void mark-paid = %d, want unchanged", got)
 	}
 
@@ -515,7 +515,7 @@ func TestManualInvoiceLifecycle(t *testing.T) {
 	if err := json.Unmarshal(paid.Body.Bytes(), &paidRes); err != nil {
 		t.Fatal(err)
 	}
-	if paid.Code != http.StatusOK || !paidRes.Changed || paidRes.BalanceMicro != 10_005_000 {
+	if paid.Code != http.StatusOK || !paidRes.Changed || paidRes.BalanceMicro != 160_080_000_000 {
 		t.Fatalf("mark-paid = %d %+v", paid.Code, paidRes)
 	}
 	if paidRes.Invoice.Status != invoiceStatusPaid || paidRes.Invoice.BillingEventID == nil {
@@ -528,7 +528,7 @@ func TestManualInvoiceLifecycle(t *testing.T) {
 		BalanceMicro int64 `json:"balance_micro"`
 	}
 	_ = json.Unmarshal(again.Body.Bytes(), &againRes)
-	if again.Code != http.StatusOK || againRes.Changed || againRes.BalanceMicro != 10_005_000 {
+	if again.Code != http.StatusOK || againRes.Changed || againRes.BalanceMicro != 160_080_000_000 {
 		t.Fatalf("mark-paid retry = %d %+v, want no-op", again.Code, againRes)
 	}
 	var events []BillingEvent
@@ -567,8 +567,8 @@ func TestManualInvoiceCannotDoubleCreditApprovedProof(t *testing.T) {
 	if paid.Code != http.StatusConflict {
 		t.Fatalf("mark paid after approved proof = %d, want 409 (body=%s)", paid.Code, paid.Body.String())
 	}
-	if got := a.tenantBalanceByID(tenant.ID); got != 10_007_000 {
-		t.Fatalf("balance = %d, want 10007000", got)
+	if got := a.tenantBalanceByID(tenant.ID); got != 160_112_000_000 {
+		t.Fatalf("balance = %d, want 160112000000", got)
 	}
 }
 
@@ -627,16 +627,16 @@ func TestManualInvoiceIDRAndUSD(t *testing.T) {
 		BalanceMicro int64 `json:"balance_micro"`
 	}
 	_ = json.Unmarshal(paid.Body.Bytes(), &paidRes)
-	if paid.Code != http.StatusOK || paidRes.BalanceMicro != 15_000_000 {
-		t.Fatalf("IDR mark-paid = %d %+v, want 15000000", paid.Code, paidRes)
+	if paid.Code != http.StatusOK || paidRes.BalanceMicro != 240_000_000_000 {
+		t.Fatalf("IDR mark-paid = %d %+v, want 240000000000", paid.Code, paidRes)
 	}
 	var ev BillingEvent
 	external := fmt.Sprintf("credit:%d:invoice:%s", tenant.ID, idrRef)
 	if err := a.db.Where("external_ref = ?", external).First(&ev).Error; err != nil {
 		t.Fatal(err)
 	}
-	if ev.AmountMicro != 5_000_000 || !strings.Contains(ev.Note, "16000 IDR/USD") {
-		t.Fatalf("invoice event = %+v, want converted 5M micro-USD with audit note", ev)
+	if ev.TokenCreditsMicro != 80_000_000_000 {
+		t.Fatalf("invoice event = %+v, want 80B token credit micro", ev)
 	}
 
 	// An explicit rate is accepted and frozen independently of later config.
@@ -670,8 +670,8 @@ func TestManualInvoiceIDRAndUSD(t *testing.T) {
 	}
 	paid = doJSON(t, r, "POST", "/api/admin/invoices/"+usdRef+"/mark-paid", a.adminKey, nil)
 	_ = json.Unmarshal(paid.Body.Bytes(), &paidRes)
-	if paid.Code != http.StatusOK || paidRes.BalanceMicro != 17_000_000 {
-		t.Fatalf("USD mark-paid = %d %+v, want 17000000", paid.Code, paidRes)
+	if paid.Code != http.StatusOK || paidRes.BalanceMicro != 272_000_000_000 {
+		t.Fatalf("USD mark-paid = %d %+v, want 272000000000", paid.Code, paidRes)
 	}
 
 	unsupported := doJSON(t, r, "POST", "/api/admin/invoices", a.adminKey, map[string]any{
@@ -754,9 +754,9 @@ func TestEmbedMetersInput(t *testing.T) {
 	var cur Tenant
 	a.db.First(&cur, tenant.ID)
 	// 3 inputs * 10 tokens * 0.10 = 3 micro
-	want := int64(10_000_000 - 3)
-	if cur.Balance != want {
-		t.Fatalf("balance = %d, want %d", cur.Balance, want)
+	want := int64(160_000_000_000 - 48_000)
+	if cur.BalanceTokenMicro != want {
+		t.Fatalf("balance = %d, want %d", cur.BalanceTokenMicro, want)
 	}
 }
 
@@ -806,7 +806,7 @@ func TestModelsAndTenant(t *testing.T) {
 		Balance int64 `json:"balance_micro"`
 	}
 	_ = json.Unmarshal(w.Body.Bytes(), &tv)
-	if tv.Balance != 10_000_000 {
+	if tv.Balance != 160_000_000_000 {
 		t.Fatalf("tenant balance = %d", tv.Balance)
 	}
 }
@@ -821,8 +821,8 @@ func TestTokenPurchaseLegacyRoute(t *testing.T) {
 	}
 	var cur Tenant
 	a.db.First(&cur, tenant.ID)
-	if cur.Balance != 15_000_000 {
-		t.Fatalf("balance = %d, want 15000000", cur.Balance)
+	if cur.BalanceTokenMicro != 240_000_000_000 {
+		t.Fatalf("balance = %d, want 240000000000", cur.BalanceTokenMicro)
 	}
 	if w := doJSON(t, a.routes(), "POST", "/api/admin/token-purchases", "bad-admin", map[string]any{
 		"key": tenant.Key, "amount_micro": 1, "idempotency_key": "bad-1",
@@ -993,7 +993,7 @@ func TestAdminTenantsCRUD(t *testing.T) {
 		Balance int64 `json:"balance_micro"`
 	}
 	_ = json.Unmarshal(w.Body.Bytes(), &top)
-	if top.Balance != 7_000_000 {
+	if top.Balance != 112_000_000_000 {
 		t.Fatalf("balance after token purchase = %d", top.Balance)
 	}
 	w = doJSON(t, routes, "PUT", "/api/admin/tenants/"+itoa(created.ID), "admin-key", map[string]any{

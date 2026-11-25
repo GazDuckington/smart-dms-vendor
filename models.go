@@ -16,15 +16,22 @@ import (
 // tenant's prepaid token balance covers usage and can be replenished with token
 // purchases. The operator manages classes in the gateway's admin console.
 type Subscription struct {
-	ID                      uint      `gorm:"primaryKey" json:"id"`
-	Name                    string    `gorm:"uniqueIndex;not null" json:"name"`
-	MonthlyInputTokens      int64     `gorm:"not null;default:0" json:"monthly_input_tokens"`
-	MonthlyOutputTokens     int64     `gorm:"not null;default:0" json:"monthly_output_tokens"`
-	BillingMode             string    `gorm:"not null;default:prepaid" json:"billing_mode"` // prepaid | postpaid_overage
-	MonthlyFeeMicro         int64     `gorm:"not null;default:0" json:"monthly_fee_micro"`
-	OverageCreditLimitMicro int64     `gorm:"not null;default:0" json:"overage_credit_limit_micro"`
-	CreatedAt               time.Time `json:"created_at"`
-	UpdatedAt               time.Time `json:"updated_at"`
+	ID                        uint      `gorm:"primaryKey" json:"id"`
+	Name                      string    `gorm:"uniqueIndex;not null" json:"name"`
+	MonthlyInputTokens        int64     `gorm:"not null;default:0" json:"monthly_input_tokens"`  // legacy quota, 0=unlimited
+	MonthlyOutputTokens       int64     `gorm:"not null;default:0" json:"monthly_output_tokens"` // legacy quota, 0=unlimited
+	BillingMode               string    `gorm:"not null;default:prepaid" json:"billing_mode"`    // prepaid | postpaid_overage
+	Currency                  string    `gorm:"not null;default:IDR" json:"currency"`
+	MonthlyPriceMicro         int64     `gorm:"not null;default:0" json:"monthly_price_micro"`          // currency micro-units
+	IncludedTokenCredits      int64     `gorm:"not null;default:0" json:"included_token_credits"`        // whole credits/month, 0=unlimited
+	TokenPackPriceMicro       int64     `gorm:"not null;default:0" json:"token_pack_price_micro"`        // currency micro-units
+	TokenPackCredits          int64     `gorm:"not null;default:0" json:"token_pack_credits"`           // whole credits per pack
+	OveragePriceMicroPerCredit int64    `gorm:"not null;default:0" json:"overage_price_micro_per_credit"` // currency micro-units per credit
+	MonthlyFeeMicro           int64     `gorm:"not null;default:0" json:"monthly_fee_micro"`             // legacy/internal
+	OverageCreditLimitMicro        int64     `gorm:"not null;default:0" json:"overage_credit_limit_micro"`    // legacy/internal USD micro limit
+	OverageCreditLimitTokenMicro   int64     `gorm:"not null;default:0" json:"overage_credit_limit_token_micro"` // 1_000_000 = 1 credit
+	CreatedAt                 time.Time `json:"created_at"`
+	UpdatedAt                 time.Time `json:"updated_at"`
 }
 
 func (Subscription) TableName() string { return "subscriptions" }
@@ -41,12 +48,14 @@ type Tenant struct {
 	ID                      uint          `gorm:"primaryKey" json:"id"`
 	Name                    string        `gorm:"not null" json:"name"`
 	Key                     string        `gorm:"uniqueIndex;not null" json:"key"`
-	Balance                 int64         `gorm:"not null" json:"balance_micro"`
+	Balance                 int64         `gorm:"not null" json:"balance_micro"` // legacy micro-USD
+	BalanceTokenMicro       int64         `gorm:"not null;default:0" json:"balance_token_micro"` // 1_000_000 = 1 token credit
 	Enabled                 bool          `gorm:"not null;default:true" json:"enabled"`
 	SubscriptionID          *uint         `json:"subscription_id,omitempty"`
 	Subscription            *Subscription `gorm:"foreignKey:SubscriptionID;constraint:OnDelete:SET NULL" json:"subscription,omitempty"`
 	AllowedOrigins          []string      `gorm:"type:text;serializer:json" json:"allowed_origins"`
-	OverageCreditLimitMicro *int64        `json:"overage_credit_limit_micro,omitempty"` // nil = use subscription default
+	OverageCreditLimitMicro      *int64        `json:"overage_credit_limit_micro,omitempty"` // legacy/internal USD micro limit
+	OverageCreditLimitTokenMicro *int64        `json:"overage_credit_limit_token_micro,omitempty"` // 1_000_000 = 1 credit
 	CreatedAt               time.Time     `json:"created_at"`
 	UpdatedAt               time.Time     `json:"updated_at"`
 }
@@ -66,8 +75,9 @@ type UsageRecord struct {
 	Kind               string     `gorm:"not null" json:"kind"` // chat | embed
 	InputTokens        int64      `gorm:"not null" json:"input_tokens"`
 	OutputTokens       int64      `gorm:"not null" json:"output_tokens"`
-	CostMicro          int64      `gorm:"not null" json:"cost_micro"`
+	CostMicro          int64      `gorm:"not null" json:"cost_micro"` // legacy micro-USD
 	AttemptedCostMicro int64      `gorm:"not null;default:0" json:"attempted_cost_micro"`
+	TokenCreditsMicro  int64      `gorm:"not null;default:0" json:"token_credits_micro"` // 1_000_000 = 1 credit
 	ChargeStatus       string     `gorm:"not null;default:paid" json:"charge_status"`   // paid | postpaid | insufficient
 	BillingBucket      string     `gorm:"not null;default:prepaid" json:"billing_bucket"` // included | prepaid | overage | insufficient
 	BilledInvoiceID    *uint      `json:"billed_invoice_id,omitempty"`
@@ -83,18 +93,20 @@ func (UsageRecord) TableName() string { return "usage_records" }
 // operator approves it, while a trusted admin-submitted proof is credited
 // immediately.
 type BillingEvent struct {
-	ID            uint       `gorm:"primaryKey" json:"id"`
-	ExternalRef   string     `gorm:"uniqueIndex;not null" json:"external_ref"`
-	TenantID      uint       `gorm:"index;not null" json:"tenant_id"`
-	Kind          string     `gorm:"not null" json:"kind"` // token_purchase | payment_proof | invoice
-	AmountMicro   int64      `gorm:"not null" json:"amount_micro"`
-	Status        string     `gorm:"not null;default:pending" json:"status"` // pending | credited
-	InvoiceRef    string     `json:"invoice_ref,omitempty"`
-	TransactionID string     `json:"transaction_id,omitempty"`
-	ProofURL      string     `json:"proof_url,omitempty"`
-	Note          string     `json:"note,omitempty"`
-	CreatedAt     time.Time  `gorm:"index" json:"created_at"`
-	CreditedAt    *time.Time `json:"credited_at,omitempty"`
+	ID                uint       `gorm:"primaryKey" json:"id"`
+	ExternalRef       string     `gorm:"uniqueIndex;not null" json:"external_ref"`
+	TenantID          uint       `gorm:"index;not null" json:"tenant_id"`
+	Kind              string     `gorm:"not null" json:"kind"` // token_purchase | payment_proof | invoice
+	AmountMicro       int64      `gorm:"not null" json:"amount_micro"` // legacy micro-USD
+	TokenCreditsMicro int64      `gorm:"not null;default:0" json:"token_credits_micro"`
+	Currency          string     `gorm:"not null;default:IDR" json:"currency"`
+	Status            string     `gorm:"not null;default:pending" json:"status"` // pending | credited
+	InvoiceRef        string     `json:"invoice_ref,omitempty"`
+	TransactionID     string     `json:"transaction_id,omitempty"`
+	ProofURL          string     `json:"proof_url,omitempty"`
+	Note              string     `json:"note,omitempty"`
+	CreatedAt         time.Time  `gorm:"index" json:"created_at"`
+	CreditedAt        *time.Time `json:"credited_at,omitempty"`
 }
 
 func (BillingEvent) TableName() string { return "billing_events" }
@@ -123,7 +135,8 @@ type Invoice struct {
 	Currency              string        `gorm:"not null;default:IDR" json:"currency"`
 	AmountMicro           int64         `gorm:"not null" json:"amount_micro"`            // in Currency's micro-unit
 	ExchangeRate          int64         `gorm:"not null;default:1" json:"exchange_rate"` // IDR per USD; 1 for USD
-	CreditAmountMicro     int64         `gorm:"not null" json:"credit_amount_micro"`     // always micro-USD; 0 for settlement-only overage
+	CreditAmountMicro     int64         `gorm:"not null" json:"credit_amount_micro"`     // legacy micro-USD
+	TokenCreditsMicro     int64         `gorm:"not null;default:0" json:"token_credits_micro"` // 1_000_000 = 1 credit
 	SettlementAmountMicro int64         `gorm:"not null;default:0" json:"settlement_amount_micro"`
 	PeriodStart           string        `json:"period_start,omitempty"` // YYYY-MM-DD
 	PeriodEnd             string        `json:"period_end,omitempty"`   // YYYY-MM-DD

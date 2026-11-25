@@ -6,6 +6,7 @@
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#039;");
   const fmtMicro = (n) => "$" + ((n || 0) / 1e6).toLocaleString("en-US", { maximumFractionDigits: 2 });
+  const fmtCredits = (n) => ((n || 0) / 1e6).toLocaleString("en-US", { maximumFractionDigits: 2 }) + " credits";
   const fmtN = (n) => {
     if (n === 0) return "0";
     if (n >= 1e6) return (n / 1e6).toFixed(1) + "M";
@@ -106,8 +107,8 @@
       $("manualInvoiceRows").innerHTML = rows.length
         ? rows.map(inv=>{
             const ref = escapeHtml(inv.ref);
-            const usd = inv.kind === 'overage' ? (inv.settlement_amount_micro||inv.amount_micro||0) : (inv.credit_amount_micro != null ? inv.credit_amount_micro : inv.amount_micro);
-            return '<tr><td><code>'+ref+'</code></td><td>'+escapeHtml(inv.tenant_name||names.get(inv.tenant_id)||("Tenant "+inv.tenant_id))+'</td><td>'+escapeHtml(inv.kind||'manual')+'</td><td>'+escapeHtml((inv.period_start||"")+(inv.period_end?" → "+inv.period_end:""))+'</td><td>'+escapeHtml(fmtAmount(inv.amount_micro, inv.currency))+'</td><td>'+escapeHtml(fmtMicro(usd))+'</td><td>'+invoiceStatusBadge(inv.status)+'</td><td>'+(inv.billing_event_id?'<code>#'+escapeHtml(inv.billing_event_id)+'</code>':'<span class="muted">—</span>')+'</td><td class="right"><button class="ghost" data-act="invprint" data-ref="'+ref+'">Print</button> '+(inv.status==="draft"?'<button class="ghost" data-act="invsend" data-ref="'+ref+'">Send</button>':'')+(inv.status==="draft"||inv.status==="sent"?' <button class="act" data-act="invpaid" data-ref="'+ref+'">'+(inv.kind==='overage'?'Mark settled':'Mark paid')+'</button> <button class="danger" data-act="invvoid" data-ref="'+ref+'">Void</button>':'')+'</td></tr>';
+            const credits = inv.token_credits_micro || 0;
+            return '<tr><td><code>'+ref+'</code></td><td>'+escapeHtml(inv.tenant_name||names.get(inv.tenant_id)||("Tenant "+inv.tenant_id))+'</td><td>'+escapeHtml(inv.kind||'manual')+'</td><td>'+escapeHtml((inv.period_start||"")+(inv.period_end?" → "+inv.period_end:""))+'</td><td>'+escapeHtml(fmtAmount(inv.amount_micro, inv.currency))+'</td><td>'+escapeHtml(fmtCredits(credits))+'</td><td>'+invoiceStatusBadge(inv.status)+'</td><td>'+(inv.billing_event_id?'<code>#'+escapeHtml(inv.billing_event_id)+'</code>':'<span class="muted">—</span>')+'</td><td class="right"><button class="ghost" data-act="invprint" data-ref="'+ref+'">Print</button> '+(inv.status==="draft"?'<button class="ghost" data-act="invsend" data-ref="'+ref+'">Send</button>':'')+(inv.status==="draft"||inv.status==="sent"?' <button class="act" data-act="invpaid" data-ref="'+ref+'">'+(inv.kind==='overage'?'Mark settled':'Mark paid')+'</button> <button class="danger" data-act="invvoid" data-ref="'+ref+'">Void</button>':'')+'</td></tr>';
           }).join("")
         : '<tr><td colspan="9" class="muted">No manual invoices yet.</td></tr>';
     }catch(e){
