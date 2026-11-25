@@ -47,17 +47,18 @@
         <tbody>
           <tr><td>Token metering, reservation, debit, rejection and usage logging</td><td>Automatic — gateway</td><td>Happens on every chat/embedding call before and after provider compute. No operator action needed.</td></tr>
           <tr><td>Per-user storage / AI-message soft quotas</td><td>Automatic — Smart DMS</td><td>Local enforcement only; these quotas never add gateway balance.</td></tr>
-          <tr><td>Top-up, trusted credit and proof approval</td><td>Manual — vendor admin</td><td>The gateway cannot verify a bank transfer, so a tenant proof stays <code>pending</code> until you approve it. Use the console, admin top-up or <code>/api/admin/payment-proof</code>.</td></tr>
+          <tr><td>Token purchase, trusted credit and proof approval</td><td>Manual — vendor admin</td><td>The gateway cannot verify a bank transfer, so a tenant proof stays <code>pending</code> until you approve it. Use the console, admin token purchase or <code>/api/admin/payment-proof</code>.</td></tr>
           <tr><td>Invoice issuance, sending, mark-paid and void</td><td>Manual — vendor admin</td><td>Create in console → Invoices, print/send it to the tenant, then mark it paid. Plan switching remains manual.</td></tr>
         </tbody>
       </table>
 
       <h3>1. Money model</h3>
       <ul>
-        <li>Model prices, balances, top-ups and ledger rows are <strong>micro-USD</strong>: <code>1,000,000 = $1.00</code>.</li>
+        <li>Model prices, token balances, token purchases and ledger rows are <strong>micro-USD</strong>: <code>1,000,000 = $1.00</code>.</li>
         <li>Manual invoices default to <strong>IDR</strong> and use micro-IDR amounts (<code>1,000,000 = Rp1</code>). USD invoices are also supported and credit 1:1. IDR is converted at a fixed rate (<code>billing.idr_per_usd</code> / <code>GATEWAY_IDR_PER_USD</code>, default <code>16000</code>) frozen on each invoice; <code>credit_amount_micro</code> is the resulting micro-USD amount added when paid.</li>
         <li>Each model has <code>price_per_1m_input_micro</code> and <code>price_per_1m_output_micro</code>. Cost = <code>(input × priceIn + output × priceOut) / 1,000,000</code>, rounded up to at least <code>1</code> micro for a non-free call.</li>
-        <li>A tenant has a prepaid <code>balance_micro</code> plus a subscription with monthly input/output token allotments. <code>0</code> means unlimited.</li>
+        <li>A tenant has a prepaid token <code>balance_micro</code> plus a subscription class with guaranteed monthly input/output token allotments. <code>0</code> means unlimited. The allotment is the included subscription quota; prepaid balance is used for token consumption and can be replenished by token purchases.</li>
+        <li><strong>Billing mode</strong>: <code>prepaid</code> means the tenant can only use allotted/bought tokens (allotment exceeded => 429, balance exhausted => 402). <code>postpaid_overage</code> means the included monthly allotment is guaranteed; usage above allotment can continue within the configured overage credit limit and is billed by a month-end overage invoice. Overage settlement does not credit prepaid balance.</li>
         <li>Price-<code>0</code> models are recorded in usage but do not reduce the balance. A zero balance is still a hard stop for every call.</li>
       </ul>
 
@@ -78,9 +79,9 @@
           <tr><td><code>usage_records.attempted_cost_micro</code></td><td>same views</td><td>What the tokens would have cost. Diff against <code>cost_micro</code> to see unpaid provider spend.</td></tr>
           <tr><td><code>usage_records.charge_status</code></td><td>same views</td><td><code>paid</code> or <code>insufficient</code>.</td></tr>
           <tr><td><code>usage_records.unpaid_calls</code></td><td><code>GET /api/tenant</code>, admin tenant views</td><td>Count of calls delivered but not fully covered by balance this UTC month.</td></tr>
-          <tr><td><code>billing_events</code></td><td><code>GET /api/admin/billing-events</code>, console → Invoices → Billing events</td><td>Top-ups and payment proofs with <code>status</code> = <code>pending</code> or <code>credited</code>, plus invoice/transaction refs and proof URL.</td></tr>
+          <tr><td><code>billing_events</code></td><td><code>GET /api/admin/billing-events</code>, console → Invoices → Billing events</td><td>Token purchases and payment proofs with <code>status</code> = <code>pending</code> or <code>credited</code>, plus invoice/transaction refs and proof URL.</td></tr>
           <tr><td><code>invoices</code></td><td><code>GET /api/admin/invoices</code>, console → Invoices → Manual invoices</td><td>Vendor-issued bills: <code>draft</code> / <code>sent</code> / <code>paid</code> / <code>void</code>, amount, lines and linked credit event.</td></tr>
-          <tr><td>Server logs</td><td>gateway stdout</td><td><code>[tenant-status]</code> for submitted proofs, <code>[payment-proof]</code> for trusted credits, <code>[topup]</code> for credit failures.</td></tr>
+          <tr><td>Server logs</td><td>gateway stdout</td><td><code>[tenant-status]</code> for submitted proofs, <code>[payment-proof]</code> for trusted credits, <code>[token-purchase]</code> for credit failures.</td></tr>
         </tbody>
       </table>
       <p class="note">Usage windows are the current UTC calendar month. Historical rows created before migration <code>000004</code> were backfilled with <code>attempted_cost_micro = cost_micro</code>.</p>
@@ -106,7 +107,7 @@
       <p class="warn"><code>proof_url</code> is recorded for human review; the gateway does not fetch or verify it. Always check the payment with your processor before approving.</p>
 
       <h3>5. Manual invoices</h3>
-      <p>Use <strong>console → Invoices → Create manual invoice</strong> to bill a tenant for usage, a top-up agreement or an adjustment. The invoice is a record of money owed; nothing is credited until you mark it paid.</p>
+      <p>Use <strong>console → Invoices → Create manual invoice</strong> to bill a tenant for token usage, a token purchase agreement or an adjustment. The invoice is a record of money owed; nothing is credited until you mark it paid.</p>
       <ol>
         <li>Choose a tenant, a stable reference, currency (<strong>IDR</strong> by default, or USD), amount or line items, billing period, due date and optional note. Amounts use micro-units of that currency. For IDR, review the <strong>IDR per USD</strong> rate; it is frozen on the invoice. Line items use <code>description|quantity|unit_amount_micro</code>, one per line; the amount becomes their sum.</li>
         <li>The row starts as <code>draft</code>. Click <strong>Print</strong> to open a print-ready page, then use the browser's <strong>Print / Save as PDF</strong> and send it to the tenant.</li>
@@ -119,7 +120,7 @@
   -d '{
     "ref": "INV-2026-001", "tenant_id": 1, "currency": "IDR", "amount_micro": 25000000000,
     "period_start": "2026-11-01", "period_end": "2026-11-30",
-    "due_date": "2026-12-05", "note": "Prepaid top-up"
+    "due_date": "2026-12-05", "note": "Prepaid token purchase"
   }'
 
 curl -X POST http://localhost:8091/api/admin/invoices/INV-2026-001/mark-paid \
@@ -128,9 +129,9 @@ curl -X POST http://localhost:8091/api/admin/invoices/INV-2026-001/mark-paid \
       <p class="note">The console generates a printable HTML document, not a background PDF generator or email sender. Keep the invoice reference for reconciliation. To issue USD instead, send <code>"currency":"USD"</code> with a micro-USD <code>amount_micro</code>; it credits 1:1. If a tenant submits a payment proof for an IDR invoice, its <code>amount_micro</code> should be the invoice's <code>credit_amount_micro</code> so the pending event matches what approval will credit.</p>
 
       <h3>6. Other ways to credit a tenant</h3>
-      <p><strong>Console:</strong> Tenants → <em>Top up</em>. The browser generates a UUID idempotency key, so a retry cannot double-credit.</p>
-      <p><strong>Admin API top-up:</strong></p>
-      <pre><code>curl -X POST http://localhost:8091/api/admin/tenants/1/topup \
+      <p><strong>Console:</strong> Tenants → <em>Credit tokens</em>. The browser generates a UUID idempotency key, so a retry cannot double-credit.</p>
+      <p><strong>Admin API token purchase:</strong></p>
+      <pre><code>curl -X POST http://localhost:8091/api/admin/tenants/1/token-purchases \
   -H "X-API-Key: $GATEWAY_ADMIN_KEY" -H 'Content-Type: application/json' \
   -d '{"amount_micro":1000000,"idempotency_key":"PAY-2026-11-001"}'</code></pre>
       <p><strong>Trusted payment notification (immediate credit):</strong></p>
@@ -148,7 +149,7 @@ curl -X POST http://localhost:8091/api/admin/invoices/INV-2026-001/mark-paid \
       <h3>7. Idempotency rules</h3>
       <ul>
         <li>Key priority: <code>idempotency_key</code> → <code>transaction_id</code> → <code>invoice_ref</code>.</li>
-        <li>Top-ups use <code>topup:&lt;tenant&gt;:&lt;key&gt;</code>. Repeating a key returns <code>duplicate</code> and does not change the balance.</li>
+        <li>Token purchases use <code>token_purchase:&lt;tenant&gt;:&lt;key&gt;</code>. Repeating a key returns <code>duplicate</code> and does not change the balance.</li>
         <li>Use a stable, unique reference per payment (invoice number or processor transaction ID). Do not reuse one reference for two different payments.</li>
         <li>Approval also checks credited events by invoice/transaction reference, so a stale pending row cannot credit the same payment twice.</li>
         <li>Manual invoice payment uses <code>credit:&lt;tenant&gt;:invoice:&lt;ref&gt;</code>. Before crediting, it checks credited events for the same invoice/transaction reference, so an already-approved tenant proof cannot pay the same invoice twice. All credit paths also rely on the unique <code>external_ref</code> key.</li>
@@ -163,9 +164,9 @@ curl -X POST http://localhost:8091/api/admin/invoices/INV-2026-001/mark-paid \
           <tr><td><code>POST /v1/tenant-status</code></td><td>tenant</td><td>Submit a payment proof. Pending only; never credits.</td></tr>
           <tr><td><code>GET /api/admin/tenants</code></td><td>admin</td><td>Tenants with balance, subscription and usage.</td></tr>
           <tr><td><code>GET /api/admin/tenants/{id}/usage-by-model</code></td><td>admin</td><td>Per-model cost, attempted cost, unpaid calls, call count.</td></tr>
-          <tr><td><code>POST /api/admin/tenants/{id}/topup</code></td><td>admin</td><td>Idempotent manual credit.</td></tr>
+          <tr><td><code>POST /api/admin/tenants/{id}/token-purchases</code></td><td>admin</td><td>Idempotent manual token credit. Legacy <code>/topup</code> still works.</td></tr>
           <tr><td><code>POST /api/admin/payment-proof</code></td><td>admin</td><td>Trusted immediate credit.</td></tr>
-          <tr><td><code>GET /api/admin/billing-events</code></td><td>admin</td><td>Latest 200 top-ups and proofs.</td></tr>
+          <tr><td><code>GET /api/admin/billing-events</code></td><td>admin</td><td>Latest 200 token purchases and proofs.</td></tr>
           <tr><td><code>POST /api/admin/billing-events/{id}/approve</code></td><td>admin</td><td>Approve one pending proof exactly once.</td></tr>
           <tr><td><code>GET /api/admin/invoices</code></td><td>admin or tenant</td><td>Manual invoices; admin sees all, tenant sees only its own.</td></tr>
           <tr><td><code>POST /api/admin/invoices</code></td><td>admin</td><td>Create a draft invoice with amount or line items.</td></tr>
@@ -196,17 +197,18 @@ curl -X POST http://localhost:8091/api/admin/invoices/INV-2026-001/mark-paid \
         <tbody>
           <tr><td>Metering, reservasi, pemotongan, penolakan, dan log pemakaian token</td><td>Otomatis — gateway</td><td>Terjadi pada setiap panggilan chat/embedding sebelum dan sesudah komputasi provider. Tidak perlu tindakan operator.</td></tr>
           <tr><td>Kuota lunak penyimpanan / pesan AI per pengguna</td><td>Otomatis — Smart DMS</td><td>Hanya penegakan lokal; kuota ini tidak pernah menambah saldo gateway.</td></tr>
-          <tr><td>Top-up, kredit tepercaya, dan persetujuan bukti</td><td>Manual — admin vendor</td><td>Gateway tidak bisa memverifikasi transfer bank, sehingga bukti tenant tetap <code>pending</code> sampai Anda menyetujuinya. Gunakan konsol, top-up admin, atau <code>/api/admin/payment-proof</code>.</td></tr>
+          <tr><td>Pembelian token, kredit tepercaya, dan persetujuan bukti</td><td>Manual — admin vendor</td><td>Gateway tidak bisa memverifikasi transfer bank, sehingga bukti tenant tetap <code>pending</code> sampai Anda menyetujuinya. Gunakan konsol, pembelian token admin, atau <code>/api/admin/payment-proof</code>.</td></tr>
           <tr><td>Penerbitan invoice, pengiriman, tandai lunas, dan void</td><td>Manual — admin vendor</td><td>Buat di konsol → Invoices, cetak/kirim ke tenant, lalu tandai lunas. Pergantian paket tetap manual.</td></tr>
         </tbody>
       </table>
 
       <h3>1. Model uang</h3>
       <ul>
-        <li>Harga model, saldo, top-up, dan baris ledger dalam <strong>mikro-USD</strong>: <code>1.000.000 = $1,00</code>.</li>
+        <li>Harga model, saldo token, pembelian token, dan baris ledger dalam <strong>mikro-USD</strong>: <code>1.000.000 = $1,00</code>.</li>
         <li>Invoice manual secara bawaan memakai <strong>IDR</strong> dengan nominal mikro-IDR (<code>1.000.000 = Rp1</code>). Invoice USD juga didukung dan mengkredit 1:1. IDR dikonversi pada kurs tetap (<code>billing.idr_per_usd</code> / <code>GATEWAY_IDR_PER_USD</code>, bawaan <code>16000</code>) yang dibekukan pada invoice; <code>credit_amount_micro</code> adalah nominal mikro-USD yang ditambahkan saat lunas.</li>
         <li>Setiap model memiliki <code>price_per_1m_input_micro</code> dan <code>price_per_1m_output_micro</code>. Biaya = <code>(input × priceIn + output × priceOut) / 1.000.000</code>, minimal <code>1</code> mikro untuk panggilan berbayar.</li>
-        <li>Setiap tenant memiliki <code>balance_micro</code> prabayar dan langganan dengan kuota token input/output bulanan. <code>0</code> berarti tidak terbatas.</li>
+        <li>Setiap tenant memiliki <code>balance_micro</code> token prabayar dan kelas langganan dengan kuota token input/output bulanan yang dijamin. <code>0</code> berarti tidak terbatas. Kuota itu adalah jatah langganan; saldo prabayar dipakai untuk konsumsi token dan dapat ditambah dengan pembelian token.</li>
+        <li><strong>Mode penagihan</strong>: <code>prepaid</code> berarti tenant hanya bisa memakai token jatah/beli (jatah habis => 429, saldo habis => 402). <code>postpaid_overage</code> berarti jatah bulanan dijamin; pemakaian di atas jatah bisa lanjut dalam batas kredit overage yang dikonfigurasi dan ditagih lewat invoice overage akhir bulan. Pelunasan overage tidak menambah saldo token prabayar.</li>
         <li>Model dengan harga <code>0</code> tetap dicatat, tetapi tidak mengurangi saldo. Saldo nol tetap menghentikan semua panggilan.</li>
       </ul>
 
@@ -227,9 +229,9 @@ curl -X POST http://localhost:8091/api/admin/invoices/INV-2026-001/mark-paid \
           <tr><td><code>usage_records.attempted_cost_micro</code></td><td>tampilan yang sama</td><td>Biaya yang seharusnya dibayar. Bandingkan dengan <code>cost_micro</code> untuk melihat biaya provider yang belum terbayar.</td></tr>
           <tr><td><code>usage_records.charge_status</code></td><td>tampilan yang sama</td><td><code>paid</code> atau <code>insufficient</code>.</td></tr>
           <tr><td><code>usage_records.unpaid_calls</code></td><td><code>GET /api/tenant</code>, tampilan admin</td><td>Jumlah panggilan yang dikirim tetapi tidak sepenuhnya tertutup saldo pada bulan UTC ini.</td></tr>
-          <tr><td><code>billing_events</code></td><td><code>GET /api/admin/billing-events</code>, konsol → Invoices → Billing events</td><td>Top-up dan bukti pembayaran dengan status <code>pending</code> atau <code>credited</code>, serta referensi invoice/transaksi dan URL bukti.</td></tr>
+          <tr><td><code>billing_events</code></td><td><code>GET /api/admin/billing-events</code>, konsol → Invoices → Billing events</td><td>Pembelian token dan bukti pembayaran dengan status <code>pending</code> atau <code>credited</code>, serta referensi invoice/transaksi dan URL bukti.</td></tr>
           <tr><td><code>invoices</code></td><td><code>GET /api/admin/invoices</code>, konsol → Invoices → Manual invoices</td><td>Invoice terbitan vendor: <code>draft</code> / <code>sent</code> / <code>paid</code> / <code>void</code>, nominal, baris, dan event kredit terkait.</td></tr>
-          <tr><td>Log server</td><td>stdout gateway</td><td><code>[tenant-status]</code> untuk bukti masuk, <code>[payment-proof]</code> untuk kredit tepercaya, <code>[topup]</code> untuk kegagalan kredit.</td></tr>
+          <tr><td>Log server</td><td>stdout gateway</td><td><code>[tenant-status]</code> untuk bukti masuk, <code>[payment-proof]</code> untuk kredit tepercaya, <code>[token-purchase]</code> untuk kegagalan kredit.</td></tr>
         </tbody>
       </table>
       <p class="note">Periode pemakaian adalah bulan kalender UTC berjalan. Baris lama sebelum migrasi <code>000004</code> sudah diisi ulang dengan <code>attempted_cost_micro = cost_micro</code>.</p>
@@ -255,7 +257,7 @@ curl -X POST http://localhost:8091/api/admin/invoices/INV-2026-001/mark-paid \
       <p class="warn"><code>proof_url</code> hanya disimpan untuk pemeriksaan manusia; gateway tidak mengunduh atau memverifikasinya. Selalu cek pembayaran ke processor sebelum menyetujui.</p>
 
       <h3>5. Invoice manual</h3>
-      <p>Gunakan <strong>konsol → Invoices → Create manual invoice</strong> untuk menagih tenant atas pemakaian, kesepakatan top-up, atau penyesuaian. Invoice adalah catatan utang; saldo belum berubah sampai Anda menandainya lunas.</p>
+      <p>Gunakan <strong>konsol → Invoices → Create manual invoice</strong> untuk menagih tenant atas pemakaian token, pembelian token, atau penyesuaian. Invoice adalah catatan utang; saldo belum berubah sampai Anda menandainya lunas.</p>
       <ol>
         <li>Pilih tenant, referensi yang stabil, mata uang (<strong>IDR</strong> sebagai bawaan, atau USD), nominal atau baris invoice, periode, jatuh tempo, dan catatan opsional. Nominal memakai mikro-unit mata uang tersebut. Untuk IDR, periksa <strong>IDR per USD</strong>; kurs dibekukan pada invoice. Baris memakai format <code>deskripsi|jumlah|nominal_satuan_mikro</code>, satu per baris; nominal menjadi jumlah baris tersebut.</li>
         <li>Baris awalnya berstatus <code>draft</code>. Klik <strong>Print</strong> untuk membuka halaman siap cetak, lalu gunakan <strong>Print / Save as PDF</strong> browser dan kirim ke tenant.</li>
@@ -268,7 +270,7 @@ curl -X POST http://localhost:8091/api/admin/invoices/INV-2026-001/mark-paid \
   -d '{
     "ref": "INV-2026-001", "tenant_id": 1, "currency": "IDR", "amount_micro": 25000000000,
     "period_start": "2026-11-01", "period_end": "2026-11-30",
-    "due_date": "2026-12-05", "note": "Top-up prabayar"
+    "due_date": "2026-12-05", "note": "Pembelian token prabayar"
   }'
 
 curl -X POST http://localhost:8091/api/admin/invoices/INV-2026-001/mark-paid \
@@ -277,9 +279,9 @@ curl -X POST http://localhost:8091/api/admin/invoices/INV-2026-001/mark-paid \
       <p class="note">Konsol menghasilkan dokumen HTML siap cetak, bukan generator PDF latar belakang atau pengirim email. Simpan referensi invoice untuk rekonsiliasi. Untuk menerbitkan USD, kirim <code>"currency":"USD"</code> dengan <code>amount_micro</code> dalam mikro-USD; kreditnya 1:1. Jika tenant mengirim bukti pembayaran untuk invoice IDR, <code>amount_micro</code>-nya harus <code>credit_amount_micro</code> invoice tersebut agar event pending cocok dengan nominal yang dikredit saat disetujui.</p>
 
       <h3>6. Cara lain menambah saldo tenant</h3>
-      <p><strong>Konsol:</strong> Tenants → <em>Top up</em>. Browser membuat kunci idempotensi UUID, sehingga pengulangan tidak menambah saldo dua kali.</p>
-      <p><strong>API admin top-up:</strong></p>
-      <pre><code>curl -X POST http://localhost:8091/api/admin/tenants/1/topup \
+      <p><strong>Konsol:</strong> Tenants → <em>Credit tokens</em>. Browser membuat kunci idempotensi UUID, sehingga pengulangan tidak menambah saldo dua kali.</p>
+      <p><strong>API admin pembelian token:</strong></p>
+      <pre><code>curl -X POST http://localhost:8091/api/admin/tenants/1/token-purchases \
   -H "X-API-Key: $GATEWAY_ADMIN_KEY" -H 'Content-Type: application/json' \
   -d '{"amount_micro":1000000,"idempotency_key":"PAY-2026-11-001"}'</code></pre>
       <p><strong>Notifikasi pembayaran tepercaya (kredit langsung):</strong></p>
@@ -297,7 +299,7 @@ curl -X POST http://localhost:8091/api/admin/invoices/INV-2026-001/mark-paid \
       <h3>7. Aturan idempotensi</h3>
       <ul>
         <li>Urutan kunci: <code>idempotency_key</code> → <code>transaction_id</code> → <code>invoice_ref</code>.</li>
-        <li>Top-up memakai <code>topup:&lt;tenant&gt;:&lt;key&gt;</code>. Mengulang kunci mengembalikan <code>duplicate</code> dan tidak mengubah saldo.</li>
+        <li>Pembelian token memakai <code>token_purchase:&lt;tenant&gt;:&lt;key&gt;</code>. Mengulang kunci mengembalikan <code>duplicate</code> dan tidak mengubah saldo.</li>
         <li>Gunakan referensi yang stabil dan unik untuk setiap pembayaran (nomor invoice atau ID transaksi processor). Jangan pakai satu referensi untuk dua pembayaran berbeda.</li>
         <li>Persetujuan juga memeriksa event yang sudah <code>credited</code> berdasarkan referensi invoice/transaksi, sehingga baris <code>pending</code> yang usang tidak bisa mengkredit pembayaran yang sama dua kali.</li>
         <li>Pembayaran invoice manual memakai <code>credit:&lt;tenant&gt;:invoice:&lt;ref&gt;</code>. Sebelum mengkredit, gateway memeriksa event <code>credited</code> dengan referensi invoice/transaksi yang sama, sehingga bukti tenant yang sudah disetujui tidak bisa membayar invoice yang sama dua kali. Semua jalur kredit juga memakai kunci unik <code>external_ref</code>.</li>
@@ -312,9 +314,9 @@ curl -X POST http://localhost:8091/api/admin/invoices/INV-2026-001/mark-paid \
           <tr><td><code>POST /v1/tenant-status</code></td><td>tenant</td><td>Kirim bukti pembayaran. Hanya pending; tidak pernah menambah saldo.</td></tr>
           <tr><td><code>GET /api/admin/tenants</code></td><td>admin</td><td>Tenant beserta saldo, langganan, dan pemakaian.</td></tr>
           <tr><td><code>GET /api/admin/tenants/{id}/usage-by-model</code></td><td>admin</td><td>Biaya per model, biaya percobaan, panggilan belum terbayar, jumlah panggilan.</td></tr>
-          <tr><td><code>POST /api/admin/tenants/{id}/topup</code></td><td>admin</td><td>Kredit manual yang idempoten.</td></tr>
+          <tr><td><code>POST /api/admin/tenants/{id}/token-purchases</code></td><td>admin</td><td>Kredit token manual yang idempoten. <code>/topup</code> lama masih berfungsi.</td></tr>
           <tr><td><code>POST /api/admin/payment-proof</code></td><td>admin</td><td>Kredit tepercaya langsung.</td></tr>
-          <tr><td><code>GET /api/admin/billing-events</code></td><td>admin</td><td>200 top-up dan bukti terbaru.</td></tr>
+          <tr><td><code>GET /api/admin/billing-events</code></td><td>admin</td><td>200 pembelian token dan bukti terbaru.</td></tr>
           <tr><td><code>POST /api/admin/billing-events/{id}/approve</code></td><td>admin</td><td>Setujui satu bukti pending tepat sekali.</td></tr>
           <tr><td><code>GET /api/admin/invoices</code></td><td>admin atau tenant</td><td>Invoice manual; admin melihat semua, tenant hanya miliknya.</td></tr>
           <tr><td><code>POST /api/admin/invoices</code></td><td>admin</td><td>Buat invoice draft dengan nominal atau baris.</td></tr>

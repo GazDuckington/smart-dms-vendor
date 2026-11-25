@@ -1,6 +1,7 @@
 package main
 
 import (
+	"time"
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
@@ -31,7 +32,7 @@ func testApp(t *testing.T, models []ModelConfig) (*app, *Tenant) {
 	if err := db.AutoMigrate(&Subscription{}, &Tenant{}, &UsageRecord{}, &BillingEvent{}, &Invoice{}); err != nil {
 		t.Fatal(err)
 	}
-	sub := Subscription{Name: "Test Plan", MonthlyInputTokens: 1000, MonthlyOutputTokens: 500}
+	sub := Subscription{Name: "Test Plan", MonthlyInputTokens: 1000, MonthlyOutputTokens: 500, BillingMode: billingModePrepaid}
 	if err := db.Create(&sub).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -261,18 +262,18 @@ func TestMeterRecordsInsufficientCharge(t *testing.T) {
 	}
 }
 
-func TestTopupIsIdempotent(t *testing.T) {
+func TestTokenPurchaseIsIdempotent(t *testing.T) {
 	a, tenant := testApp(t, nil)
-	path := "/api/admin/tenants/" + strconv.Itoa(int(tenant.ID)) + "/topup"
+	path := "/api/admin/tenants/" + strconv.Itoa(int(tenant.ID)) + "/token-purchases"
 	body := map[string]any{"amount_micro": 1000, "idempotency_key": "PAY-1"}
 
 	first := doJSON(t, a.routes(), "POST", path, a.adminKey, body)
 	if first.Code != http.StatusOK {
-		t.Fatalf("first topup = %d, body=%s", first.Code, first.Body.String())
+		t.Fatalf("first token purchase = %d, body=%s", first.Code, first.Body.String())
 	}
 	second := doJSON(t, a.routes(), "POST", path, a.adminKey, body)
 	if second.Code != http.StatusOK {
-		t.Fatalf("second topup = %d, body=%s", second.Code, second.Body.String())
+		t.Fatalf("second token purchase = %d, body=%s", second.Code, second.Body.String())
 	}
 	var res struct {
 		BalanceMicro int64 `json:"balance_micro"`
@@ -286,7 +287,7 @@ func TestTopupIsIdempotent(t *testing.T) {
 	}
 	var events []BillingEvent
 	a.db.Find(&events)
-	if len(events) != 1 || events[0].Kind != billingKindTopup || events[0].Status != billingStatusCredited {
+	if len(events) != 1 || events[0].Kind != billingKindTokenPurchase || events[0].Status != billingStatusCredited {
 		t.Fatalf("billing events = %+v", events)
 	}
 }
@@ -810,21 +811,21 @@ func TestModelsAndTenant(t *testing.T) {
 	}
 }
 
-func TestTopup(t *testing.T) {
+func TestTokenPurchaseLegacyRoute(t *testing.T) {
 	a, tenant := testApp(t, nil)
 	w := doJSON(t, a.routes(), "POST", "/api/admin/topup", "admin-key", map[string]any{
-		"key": tenant.Key, "amount_micro": 5_000_000,
+		"key": tenant.Key, "amount_micro": 5_000_000, "idempotency_key": "legacy-1",
 	})
 	if w.Code != http.StatusOK {
-		t.Fatalf("topup status = %d body=%s", w.Code, w.Body.String())
+		t.Fatalf("token purchase status = %d body=%s", w.Code, w.Body.String())
 	}
 	var cur Tenant
 	a.db.First(&cur, tenant.ID)
 	if cur.Balance != 15_000_000 {
 		t.Fatalf("balance = %d, want 15000000", cur.Balance)
 	}
-	if w := doJSON(t, a.routes(), "POST", "/api/admin/topup", "bad-admin", map[string]any{
-		"key": tenant.Key, "amount_micro": 1,
+	if w := doJSON(t, a.routes(), "POST", "/api/admin/token-purchases", "bad-admin", map[string]any{
+		"key": tenant.Key, "amount_micro": 1, "idempotency_key": "bad-1",
 	}); w.Code != http.StatusUnauthorized {
 		t.Fatalf("bad admin key status = %d", w.Code)
 	}
@@ -982,18 +983,18 @@ func TestAdminTenantsCRUD(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("list status = %d", w.Code)
 	}
-	w = doJSON(t, routes, "POST", "/api/admin/tenants/"+itoa(created.ID)+"/topup", "admin-key", map[string]any{
-		"amount_micro": 2_000_000,
+	w = doJSON(t, routes, "POST", "/api/admin/tenants/"+itoa(created.ID)+"/token-purchases", "admin-key", map[string]any{
+		"amount_micro": 2_000_000, "idempotency_key": "purchase-1",
 	})
 	if w.Code != http.StatusOK {
-		t.Fatalf("topup status = %d body=%s", w.Code, w.Body.String())
+		t.Fatalf("token purchase status = %d body=%s", w.Code, w.Body.String())
 	}
 	var top struct {
 		Balance int64 `json:"balance_micro"`
 	}
 	_ = json.Unmarshal(w.Body.Bytes(), &top)
 	if top.Balance != 7_000_000 {
-		t.Fatalf("balance after topup = %d", top.Balance)
+		t.Fatalf("balance after token purchase = %d", top.Balance)
 	}
 	w = doJSON(t, routes, "PUT", "/api/admin/tenants/"+itoa(created.ID), "admin-key", map[string]any{
 		"enabled": false,
@@ -1451,4 +1452,59 @@ func TestAgentEditInlineBytes(t *testing.T) {
 	if len(resp.Output) == 0 {
 		t.Fatal("expected officecli output")
 	}
+}
+
+
+func TestPostpaidOverageAllowsWithinCreditLimitAndInvoicesOnce(t *testing.T) {
+	srv := fakeOpenAI(t)
+	a, tenant := testApp(t, []ModelConfig{{ID: "gpt-mini", Kind: "chat", Provider: "openai", Price1MInMicro: 1_000_000, Price1MOutMicro: 2_000_000}})
+	a.cfg.Providers["openai"] = ProviderConfig{BaseURL: srv.URL, APIKeyEnv: "X"}
+	sub := Subscription{Name: "Postpaid", MonthlyInputTokens: 1, MonthlyOutputTokens: 0, BillingMode: billingModePostpaidOverage, OverageCreditLimitMicro: 1_000_000}
+	if err := a.db.Create(&sub).Error; err != nil { t.Fatal(err) }
+	if err := a.db.Model(&Tenant{}).Where("id = ?", tenant.ID).Updates(map[string]any{"subscription_id": sub.ID, "balance": 0}).Error; err != nil { t.Fatal(err) }
+	a.db.First(tenant, tenant.ID)
+
+	w := doJSON(t, a.routes(), "POST", "/v1/chat/completions", tenant.Key, map[string]any{"model": "gpt-mini", "messages": []map[string]string{{"role": "user", "content": "hi"}}})
+	if w.Code != http.StatusOK { t.Fatalf("status=%d body=%s", w.Code, w.Body.String()) }
+	var rec UsageRecord
+	if err := a.db.Where("tenant_id = ?", tenant.ID).First(&rec).Error; err != nil { t.Fatal(err) }
+	if rec.ChargeStatus != chargeStatusPostpaid { t.Fatalf("charge_status=%s want postpaid", rec.ChargeStatus) }
+	if rec.BillingBucket != billingBucketOverage { t.Fatalf("bucket=%s want overage", rec.BillingBucket) }
+	if rec.CostMicro != 0 || rec.AttemptedCostMicro <= 0 { t.Fatalf("unexpected costs %+v", rec) }
+
+	// generate overage invoice for current month
+	period := time.Now().UTC().Format("2006-01")
+	w = doJSON(t, a.routes(), "POST", "/api/admin/invoices/generate-overage", "admin-key", map[string]any{"period": period, "tenant_id": tenant.ID})
+	if w.Code != http.StatusOK { t.Fatalf("generate status=%d body=%s", w.Code, w.Body.String()) }
+	var gen struct{ Data []Invoice `json:"data"` }
+	_ = json.Unmarshal(w.Body.Bytes(), &gen)
+	if len(gen.Data) != 1 { t.Fatalf("expected 1 invoice, got %+v", gen) }
+	inv := gen.Data[0]
+	if inv.Kind != invoiceKindOverage { t.Fatalf("kind=%s", inv.Kind) }
+	if inv.SettlementAmountMicro <= 0 { t.Fatalf("settlement=%d", inv.SettlementAmountMicro) }
+
+	w = doJSON(t, a.routes(), "POST", "/api/admin/invoices/generate-overage", "admin-key", map[string]any{"period": period, "tenant_id": tenant.ID})
+	if w.Code != http.StatusOK { t.Fatalf("regen status=%d body=%s", w.Code, w.Body.String()) }
+	var count int64
+	a.db.Model(&Invoice{}).Where("ref = ?", inv.Ref).Count(&count)
+	if count != 1 { t.Fatalf("invoice count=%d want 1", count) }
+
+	// mark paid settles debt, does not credit prepaid balance
+	before := a.tenantBalanceByID(tenant.ID)
+	w = doJSON(t, a.routes(), "POST", "/api/admin/invoices/"+inv.Ref+"/mark-paid", "admin-key", map[string]any{"transaction_id":"tx-ovg"})
+	if w.Code != http.StatusOK { t.Fatalf("mark-paid status=%d body=%s", w.Code, w.Body.String()) }
+	after := a.tenantBalanceByID(tenant.ID)
+	if after != before { t.Fatalf("balance changed by settlement: before=%d after=%d", before, after) }
+	var ev BillingEvent
+	if err := a.db.Where("external_ref = ?", fmt.Sprintf("credit:%d:invoice:%s", tenant.ID, inv.Ref)).First(&ev).Error; err != nil { t.Fatal(err) }
+	if ev.Kind != billingKindDebtSettlement { t.Fatalf("event kind=%s want debt_settlement", ev.Kind) }
+}
+
+func TestPrepaidStillBlocksOverAllotment(t *testing.T) {
+	srv := fakeOpenAI(t)
+	a, tenant := testApp(t, []ModelConfig{{ID: "gpt-mini", Kind: "chat", Provider: "openai"}})
+	a.cfg.Providers["openai"] = ProviderConfig{BaseURL: srv.URL, APIKeyEnv: "X"}
+	a.db.Model(&Subscription{}).Where("id = ?", *tenant.SubscriptionID).Update("monthly_input_tokens", 1)
+	w := doJSON(t, a.routes(), "POST", "/v1/chat/completions", tenant.Key, map[string]any{"model": "gpt-mini", "messages": []map[string]string{{"role": "user", "content": "hello world"}}})
+	if w.Code != http.StatusTooManyRequests { t.Fatalf("status=%d body=%s want 429", w.Code, w.Body.String()) }
 }

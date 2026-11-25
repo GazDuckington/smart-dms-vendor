@@ -60,6 +60,7 @@ type app struct {
 type spendReservation struct {
 	tenantID uint
 	cost     int64
+	source   string // prepaid | postpaid
 }
 
 // ---------------------------------------------------------------------------
@@ -223,8 +224,9 @@ func (a *app) subscriptionFor(t *Tenant) *Subscription {
 
 // checkAllotment returns a monthly-quota error (surfaced as 429) if charging
 // `in` more input tokens would push the tenant past its subscription class's
-// monthly input allotment. Output tokens are not knowable up front, so the
-// input cap is the enforced gate; balance stays the hard cap on spend.
+// guaranteed monthly input allotment. Postpaid_overage tenants may exceed the
+// included allotment; reserveSpend enforces prepaid balance or postpaid credit
+// limit instead.
 func (a *app) checkAllotment(t *Tenant, in int64) error {
 	s := a.subscriptionFor(t)
 	if s == nil || s.MonthlyInputTokens <= 0 {
@@ -232,6 +234,9 @@ func (a *app) checkAllotment(t *Tenant, in int64) error {
 	}
 	curIn, _, _ := a.monthUsage(t)
 	if curIn+in > s.MonthlyInputTokens {
+		if a.billingMode(t) == billingModePostpaidOverage {
+			return nil
+		}
 		return fmt.Errorf("monthly input token allotment exceeded (%d/%d used)", curIn, s.MonthlyInputTokens)
 	}
 	return nil
@@ -263,10 +268,49 @@ func chargeMicro(m *ModelConfig, in, out int64) int64 {
 	return cost
 }
 
+func (a *app) billingMode(t *Tenant) string {
+	sub := a.subscriptionFor(t)
+	if sub == nil || strings.TrimSpace(sub.BillingMode) == "" {
+		return billingModePrepaid
+	}
+	mode := strings.TrimSpace(sub.BillingMode)
+	if mode == billingModePostpaidOverage {
+		return billingModePostpaidOverage
+	}
+	return billingModePrepaid
+}
+
+func (a *app) overageCreditLimit(t *Tenant) int64 {
+	if t.OverageCreditLimitMicro != nil {
+		if *t.OverageCreditLimitMicro < 0 {
+			return 0
+		}
+		return *t.OverageCreditLimitMicro
+	}
+	sub := a.subscriptionFor(t)
+	if sub == nil || sub.OverageCreditLimitMicro < 0 {
+		return 0
+	}
+	return sub.OverageCreditLimitMicro
+}
+
+func (a *app) unbilledPostpaidMicro(t *Tenant) int64 {
+	var total int64
+	a.db.Model(&UsageRecord{}).
+		Select("COALESCE(SUM(attempted_cost_micro - cost_micro),0)").
+		Where("tenant_id = ? AND charge_status = ? AND billed_invoice_id IS NULL", t.ID, chargeStatusPostpaid).
+		Scan(&total)
+	if total < 0 {
+		return 0
+	}
+	return total
+}
+
 // reserveSpend atomically checks the tenant's *available* balance (DB balance
-// minus in-flight reservations) and records a hold for the estimated worst-case
-// cost. The hold is released by meter() once the real token counts are known.
-// This prevents concurrent calls from each spending the same remaining credit.
+// minus in-flight prepaid reservations) and records a hold for the estimated
+// worst-case cost. For postpaid_overage tenants, if prepaid balance cannot
+// cover the request but unbilled+in-flight postpaid debt is within the credit
+// limit, the hold is recorded as postpaid. The hold is released by meter().
 func (a *app) reserveSpend(t *Tenant, m *ModelConfig, in, out int64) (uint64, error) {
 	cost := chargeMicro(m, in, out)
 
@@ -275,21 +319,41 @@ func (a *app) reserveSpend(t *Tenant, m *ModelConfig, in, out int64) (uint64, er
 	if a.reservations == nil {
 		a.reservations = make(map[uint64]spendReservation)
 	}
-	var held int64
+	var heldPrepaid, heldPostpaid int64
 	for _, r := range a.reservations {
-		if r.tenantID == t.ID {
-			held += r.cost
+		if r.tenantID != t.ID {
+			continue
+		}
+		if r.source == chargeStatusPostpaid {
+			heldPostpaid += r.cost
+		} else {
+			heldPrepaid += r.cost
 		}
 	}
-	available := a.tenantBalanceByID(t.ID) - held
-	if available <= 0 {
+	available := a.tenantBalanceByID(t.ID) - heldPrepaid
+	if available < 0 {
+		available = 0
+	}
+	if available <= 0 && a.billingMode(t) != billingModePostpaidOverage {
 		return 0, errNoBalance
 	}
+	source := "prepaid"
 	if cost > available {
-		return 0, fmt.Errorf("insufficient balance: need %d micro, have %d available", cost, available)
+		if a.billingMode(t) != billingModePostpaidOverage {
+			return 0, fmt.Errorf("insufficient balance: need %d micro, have %d available", cost, available)
+		}
+		limit := a.overageCreditLimit(t)
+		unbilled := a.unbilledPostpaidMicro(t)
+		if limit <= 0 || unbilled+heldPostpaid+cost > limit {
+			if available <= 0 {
+				return 0, errNoBalance
+			}
+			return 0, fmt.Errorf("insufficient balance/overage credit: need %d micro, prepaid available %d, postpaid limit %d, unbilled %d", cost, available, limit, unbilled+heldPostpaid)
+		}
+		source = chargeStatusPostpaid
 	}
 	a.reserveSeq++
-	a.reservations[a.reserveSeq] = spendReservation{tenantID: t.ID, cost: cost}
+	a.reservations[a.reserveSeq] = spendReservation{tenantID: t.ID, cost: cost, source: source}
 	return a.reserveSeq, nil
 }
 
@@ -307,9 +371,11 @@ func (a *app) releaseSpend(id uint64) {
 // billing_events is the real guard; ON CONFLICT DO NOTHING keeps a retry from
 // aborting a Postgres transaction or looking like a server error.
 const (
-	billingKindTopup   = "topup"
-	billingKindProof   = "payment_proof"
-	billingKindInvoice = "invoice"
+	billingKindTokenPurchase     = "token_purchase"
+	billingKindProof             = "payment_proof"
+	billingKindInvoice           = "invoice"
+	billingKindDebtSettlement    = "debt_settlement"
+	billingKindSubscriptionCredit = "subscription_credit"
 
 	billingStatusPending  = "pending"
 	billingStatusCredited = "credited"
@@ -321,6 +387,22 @@ const (
 
 	invoiceCurrencyIDR = "IDR"
 	invoiceCurrencyUSD = "USD"
+
+	invoiceKindManual       = "manual"
+	invoiceKindOverage      = "overage"
+	invoiceKindSubscription = "subscription"
+
+	billingModePrepaid         = "prepaid"
+	billingModePostpaidOverage = "postpaid_overage"
+
+	chargeStatusPaid         = "paid"
+	chargeStatusPostpaid     = "postpaid"
+	chargeStatusInsufficient = "insufficient"
+
+	billingBucketIncluded     = "included"
+	billingBucketPrepaid      = "prepaid"
+	billingBucketOverage      = "overage"
+	billingBucketInsufficient = "insufficient"
 )
 
 // Invoice refs become URL path segments and printable document numbers, so keep
@@ -329,7 +411,7 @@ var invoiceRefRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{2,127}$`)
 
 // creditEventTx inserts a unique credited event and adds its amount to the
 // tenant inside the caller's transaction. A repeated external ref is a no-op,
-// so retried top-ups, payment notifications and invoice payments cannot credit
+// so retried token purchases, payment notifications and invoice payments cannot credit
 // twice. The caller holds a.mu when it opens that transaction.
 func (a *app) creditEventTx(tx *gorm.DB, tenantID uint, externalRef, kind string, amount int64, extra BillingEvent) (BillingEvent, bool, error) {
 	if strings.TrimSpace(externalRef) == "" {
@@ -491,17 +573,22 @@ func (a *app) approveBillingEvent(id uint) (BillingEvent, bool, error) {
 }
 
 // meter charges the tenant for one call: computes cost from token counts and
-// per-model pricing, decrements the balance and appends the ledger row. A call
-// whose actual cost exceeds the remaining balance is still recorded — with
-// CostMicro 0, AttemptedCostMicro set, and ChargeStatus "insufficient" — so it
-// can be reconciled rather than silently looking free.
+// per-model pricing, decrements the balance and appends the ledger row. If the
+// reservation was postpaid, the call may be recorded as postpaid overage debt
+// (charge_status=postpaid, cost_micro=0, attempted_cost_micro=actual). A call
+// that is not postpaid-authorized and cannot be debited is recorded as
+// insufficient so it can be reconciled rather than silently looking free.
 func (a *app) meter(t *Tenant, m *ModelConfig, kind string, in, out int64, reservationID uint64) {
 	attempted := chargeMicro(m, in, out)
 
 	a.mu.Lock()
+	resSource := "prepaid"
 	// Release the pre-flight hold in the same critical section as the debit so
 	// another request cannot see the credit as available before it is charged.
 	if reservationID != 0 {
+		if r, ok := a.reservations[reservationID]; ok {
+			resSource = r.source
+		}
 		delete(a.reservations, reservationID)
 	}
 	// Atomic conditional decrement (see note above).
@@ -510,11 +597,24 @@ func (a *app) meter(t *Tenant, m *ModelConfig, kind string, in, out int64, reser
 		UpdateColumn("balance", gorm.Expr("balance - ?", attempted))
 	charged := res.Error == nil && res.RowsAffected > 0
 	chargedCost := int64(0)
-	status := "paid"
+	status := chargeStatusPaid
+	bucket := billingBucketPrepaid
 	if charged {
 		chargedCost = attempted
+		if sub := a.subscriptionFor(t); sub != nil && sub.MonthlyInputTokens > 0 {
+			curIn, _, _ := a.monthUsage(t)
+			if curIn <= sub.MonthlyInputTokens {
+				bucket = billingBucketIncluded
+			}
+		}
 	} else if attempted > 0 {
-		status = "insufficient"
+		if resSource == chargeStatusPostpaid && a.billingMode(t) == billingModePostpaidOverage {
+			status = chargeStatusPostpaid
+			bucket = billingBucketOverage
+		} else {
+			status = chargeStatusInsufficient
+			bucket = billingBucketInsufficient
+		}
 	}
 	a.db.Create(&UsageRecord{
 		TenantID:           t.ID,
@@ -525,6 +625,7 @@ func (a *app) meter(t *Tenant, m *ModelConfig, kind string, in, out int64, reser
 		CostMicro:          chargedCost,
 		AttemptedCostMicro: attempted,
 		ChargeStatus:       status,
+		BillingBucket:      bucket,
 	})
 	a.mu.Unlock()
 
@@ -537,7 +638,7 @@ func (a *app) meter(t *Tenant, m *ModelConfig, kind string, in, out int64, reser
 		if sub := a.subscriptionFor(t); sub != nil && sub.MonthlyOutputTokens > 0 {
 			_, outToks, _ := a.monthUsage(t)
 			if outToks > sub.MonthlyOutputTokens {
-				log.Printf("[meter] tenant=%d exceeded monthly output allotment (%d/%d)",
+				log.Printf("[meter] tenant=%d exceeded monthly output token allotment (%d/%d)",
 					t.ID, outToks, sub.MonthlyOutputTokens)
 			}
 		}
@@ -545,6 +646,9 @@ func (a *app) meter(t *Tenant, m *ModelConfig, kind string, in, out int64, reser
 			newBalance := a.tenantBalance(t)
 			a.webhooks.CheckAndAlert(t, newBalance, 0)
 		}
+	} else if status == chargeStatusPostpaid {
+		log.Printf("[meter] tenant=%d postpaid overage model=%s kind=%s in=%d out=%d attempted=%d",
+			t.ID, m.ID, kind, in, out, attempted)
 	} else {
 		log.Printf("[meter] tenant=%d insufficient balance for cost=%d (in=%d out=%d)",
 			t.ID, attempted, in, out)
@@ -923,15 +1027,20 @@ func (a *app) handleTenant(w http.ResponseWriter, r *http.Request) {
 	var sub *map[string]any
 	if s != nil {
 		sub = &map[string]any{
-			"name":                  s.Name,
-			"monthly_input_tokens":  s.MonthlyInputTokens,
-			"monthly_output_tokens": s.MonthlyOutputTokens,
+			"name":                      s.Name,
+			"monthly_input_tokens":      s.MonthlyInputTokens,
+			"monthly_output_tokens":     s.MonthlyOutputTokens,
+			"billing_mode":              s.BillingMode,
+			"overage_credit_limit_micro": s.OverageCreditLimitMicro,
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"name":          t.Name,
 		"balance_micro": a.tenantBalance(t),
 		"subscription":  sub,
+		"billing_mode":  a.billingMode(t),
+		"unbilled_postpaid_micro": a.unbilledPostpaidMicro(t),
+		"overage_credit_limit_micro": a.overageCreditLimit(t),
 		"usage_this_month": map[string]any{
 			"input_tokens":         inToks,
 			"output_tokens":        outToks,
@@ -942,9 +1051,9 @@ func (a *app) handleTenant(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// handleTopup is the vendor-side balance replenishment (guarded by the admin
-// key sent as X-API-Key; the superadmin console calls this).
-func (a *app) handleTopup(w http.ResponseWriter, r *http.Request) {
+// handleTokenPurchase is vendor-side token credit replenishment (guarded by the
+// admin key sent as X-API-Key; the superadmin console calls this).
+func (a *app) handleTokenPurchase(w http.ResponseWriter, r *http.Request) {
 	if !a.adminOK(r) {
 		writeErr(w, http.StatusUnauthorized, "invalid admin key")
 		return
@@ -968,11 +1077,11 @@ func (a *app) handleTopup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if key := strings.TrimSpace(in.IdempotencyKey); key != "" {
-		ref := fmt.Sprintf("topup:%d:%s", t.ID, key)
-		credited, err := a.creditEvent(&t, ref, billingKindTopup, in.AmountMicro, BillingEvent{Note: "legacy key top-up"})
+		ref := fmt.Sprintf("token_purchase:%d:%s", t.ID, key)
+		credited, err := a.creditEvent(&t, ref, billingKindTokenPurchase, in.AmountMicro, BillingEvent{Note: "legacy key token purchase"})
 		if err != nil {
-			log.Printf("[topup] credit failed: tenant=%d err=%v", t.ID, err)
-			writeErr(w, http.StatusInternalServerError, "could not credit top-up")
+			log.Printf("[token-purchase] credit failed: tenant=%d err=%v", t.ID, err)
+			writeErr(w, http.StatusInternalServerError, "could not credit token purchase")
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -1035,14 +1144,30 @@ func (a *app) handleListSubscriptions(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleCreateSubscription adds a subscription class.
+func normalizeBillingMode(mode string) (string, error) {
+	mode = strings.TrimSpace(strings.ToLower(mode))
+	if mode == "" {
+		return billingModePrepaid, nil
+	}
+	switch mode {
+	case billingModePrepaid, billingModePostpaidOverage:
+		return mode, nil
+	default:
+		return "", fmt.Errorf("invalid billing_mode: %s", mode)
+	}
+}
+
 func (a *app) handleCreateSubscription(w http.ResponseWriter, r *http.Request) {
 	if !a.requireAdmin(w, r) {
 		return
 	}
 	var in struct {
-		Name                string `json:"name"`
-		MonthlyInputTokens  int64  `json:"monthly_input_tokens"`
-		MonthlyOutputTokens int64  `json:"monthly_output_tokens"`
+		Name                    string `json:"name"`
+		MonthlyInputTokens      int64  `json:"monthly_input_tokens"`
+		MonthlyOutputTokens     int64  `json:"monthly_output_tokens"`
+		BillingMode             string `json:"billing_mode"`
+		MonthlyFeeMicro         int64  `json:"monthly_fee_micro"`
+		OverageCreditLimitMicro int64  `json:"overage_credit_limit_micro"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid body")
@@ -1053,13 +1178,29 @@ func (a *app) handleCreateSubscription(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if in.MonthlyInputTokens < 0 || in.MonthlyOutputTokens < 0 {
-		writeErr(w, http.StatusBadRequest, "allotments cannot be negative")
+		writeErr(w, http.StatusBadRequest, "token allotments cannot be negative")
+		return
+	}
+	if in.MonthlyFeeMicro < 0 || in.OverageCreditLimitMicro < 0 {
+		writeErr(w, http.StatusBadRequest, "billing amounts cannot be negative")
+		return
+	}
+	mode, err := normalizeBillingMode(in.BillingMode)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if mode == billingModePostpaidOverage && in.OverageCreditLimitMicro <= 0 {
+		writeErr(w, http.StatusBadRequest, "postpaid_overage subscriptions require overage_credit_limit_micro > 0")
 		return
 	}
 	s := Subscription{
-		Name:                strings.TrimSpace(in.Name),
-		MonthlyInputTokens:  in.MonthlyInputTokens,
-		MonthlyOutputTokens: in.MonthlyOutputTokens,
+		Name:                    strings.TrimSpace(in.Name),
+		MonthlyInputTokens:      in.MonthlyInputTokens,
+		MonthlyOutputTokens:     in.MonthlyOutputTokens,
+		BillingMode:             mode,
+		MonthlyFeeMicro:         in.MonthlyFeeMicro,
+		OverageCreditLimitMicro: in.OverageCreditLimitMicro,
 	}
 	if err := a.db.Create(&s).Error; err != nil {
 		writeErr(w, http.StatusInternalServerError, "could not create subscription")
@@ -1068,7 +1209,7 @@ func (a *app) handleCreateSubscription(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, s)
 }
 
-// handleUpdateSubscription patches a class's name and/or monthly allotments.
+// handleUpdateSubscription patches a subscription class.
 func (a *app) handleUpdateSubscription(w http.ResponseWriter, r *http.Request) {
 	if !a.requireAdmin(w, r) {
 		return
@@ -1079,9 +1220,12 @@ func (a *app) handleUpdateSubscription(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct {
-		Name                *string `json:"name"`
-		MonthlyInputTokens  *int64  `json:"monthly_input_tokens"`
-		MonthlyOutputTokens *int64  `json:"monthly_output_tokens"`
+		Name                    *string `json:"name"`
+		MonthlyInputTokens      *int64  `json:"monthly_input_tokens"`
+		MonthlyOutputTokens     *int64  `json:"monthly_output_tokens"`
+		BillingMode             *string `json:"billing_mode"`
+		MonthlyFeeMicro         *int64  `json:"monthly_fee_micro"`
+		OverageCreditLimitMicro *int64  `json:"overage_credit_limit_micro"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid body")
@@ -1102,17 +1246,49 @@ func (a *app) handleUpdateSubscription(w http.ResponseWriter, r *http.Request) {
 	}
 	if in.MonthlyInputTokens != nil {
 		if *in.MonthlyInputTokens < 0 {
-			writeErr(w, http.StatusBadRequest, "allotment cannot be negative")
+			writeErr(w, http.StatusBadRequest, "token allotment cannot be negative")
 			return
 		}
 		updates["monthly_input_tokens"] = *in.MonthlyInputTokens
 	}
 	if in.MonthlyOutputTokens != nil {
 		if *in.MonthlyOutputTokens < 0 {
-			writeErr(w, http.StatusBadRequest, "allotment cannot be negative")
+			writeErr(w, http.StatusBadRequest, "token allotment cannot be negative")
 			return
 		}
 		updates["monthly_output_tokens"] = *in.MonthlyOutputTokens
+	}
+	if in.MonthlyFeeMicro != nil {
+		if *in.MonthlyFeeMicro < 0 {
+			writeErr(w, http.StatusBadRequest, "monthly_fee_micro cannot be negative")
+			return
+		}
+		updates["monthly_fee_micro"] = *in.MonthlyFeeMicro
+	}
+	if in.OverageCreditLimitMicro != nil {
+		if *in.OverageCreditLimitMicro < 0 {
+			writeErr(w, http.StatusBadRequest, "overage_credit_limit_micro cannot be negative")
+			return
+		}
+		updates["overage_credit_limit_micro"] = *in.OverageCreditLimitMicro
+	}
+	mode := s.BillingMode
+	if in.BillingMode != nil {
+		m, err := normalizeBillingMode(*in.BillingMode)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		mode = m
+		updates["billing_mode"] = m
+	}
+	limit := s.OverageCreditLimitMicro
+	if in.OverageCreditLimitMicro != nil {
+		limit = *in.OverageCreditLimitMicro
+	}
+	if mode == billingModePostpaidOverage && limit <= 0 {
+		writeErr(w, http.StatusBadRequest, "postpaid_overage subscriptions require overage_credit_limit_micro > 0")
+		return
 	}
 	if len(updates) == 0 {
 		writeErr(w, http.StatusBadRequest, "no fields to update")
@@ -1148,14 +1324,17 @@ func (a *app) handleDeleteSubscription(w http.ResponseWriter, r *http.Request) {
 // in the response when it's newly generated (createTenant) to show to the
 // operator once; subsequent fetches omit it to avoid leaking secrets in logs.
 type tenantAdminView struct {
-	ID             uint          `json:"id"`
-	Name           string        `json:"name"`
-	Key            string        `json:"key,omitempty"`
-	BalanceMicro   int64         `json:"balance_micro"`
-	Enabled        bool          `json:"enabled"`
-	Subscription   *Subscription `json:"subscription,omitempty"`
-	AllowedOrigins []string      `json:"allowed_origins"`
-	UsageThisMonth struct {
+	ID                      uint          `json:"id"`
+	Name                    string        `json:"name"`
+	Key                     string        `json:"key,omitempty"`
+	BalanceMicro            int64         `json:"balance_micro"`
+	Enabled                 bool          `json:"enabled"`
+	Subscription            *Subscription `json:"subscription,omitempty"`
+	AllowedOrigins          []string      `json:"allowed_origins"`
+	BillingMode             string        `json:"billing_mode"`
+	OverageCreditLimitMicro *int64        `json:"overage_credit_limit_micro,omitempty"`
+	UnbilledPostpaidMicro   int64         `json:"unbilled_postpaid_micro"`
+	UsageThisMonth          struct {
 		InputTokens        int64 `json:"input_tokens"`
 		OutputTokens       int64 `json:"output_tokens"`
 		CostMicro          int64 `json:"cost_micro"`
@@ -1167,12 +1346,15 @@ type tenantAdminView struct {
 
 func (a *app) tenantAdminViewOf(t Tenant) tenantAdminView {
 	v := tenantAdminView{
-		ID:             t.ID,
-		Name:           t.Name,
-		BalanceMicro:   a.tenantBalance(&t),
-		Enabled:        t.Enabled,
-		AllowedOrigins: t.AllowedOrigins,
-		CreatedAt:      t.CreatedAt,
+		ID:                      t.ID,
+		Name:                    t.Name,
+		BalanceMicro:            a.tenantBalance(&t),
+		Enabled:                 t.Enabled,
+		AllowedOrigins:          t.AllowedOrigins,
+		BillingMode:             a.billingMode(&t),
+		OverageCreditLimitMicro: t.OverageCreditLimitMicro,
+		UnbilledPostpaidMicro:   a.unbilledPostpaidMicro(&t),
+		CreatedAt:               t.CreatedAt,
 	}
 	v.Subscription = a.subscriptionFor(&t)
 	in, out, cost, attempted, unpaid := a.monthBillingUsage(&t)
@@ -1314,8 +1496,8 @@ func (a *app) handleUpdateTenant(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, a.tenantAdminViewOf(t))
 }
 
-// handleTenantTopup adds prepaid balance to a tenant by id.
-func (a *app) handleTenantTopup(w http.ResponseWriter, r *http.Request) {
+// handleTenantTokenPurchase adds prepaid token credit to a tenant by id.
+func (a *app) handleTenantTokenPurchase(w http.ResponseWriter, r *http.Request) {
 	if !a.requireAdmin(w, r) {
 		return
 	}
@@ -1342,11 +1524,11 @@ func (a *app) handleTenantTopup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if key := strings.TrimSpace(in.IdempotencyKey); key != "" {
-		ref := fmt.Sprintf("topup:%d:%s", t.ID, key)
-		credited, err := a.creditEvent(&t, ref, billingKindTopup, in.AmountMicro, BillingEvent{Note: "operator top-up"})
+		ref := fmt.Sprintf("token_purchase:%d:%s", t.ID, key)
+		credited, err := a.creditEvent(&t, ref, billingKindTokenPurchase, in.AmountMicro, BillingEvent{Note: "operator token purchase"})
 		if err != nil {
-			log.Printf("[topup] credit failed: tenant=%d err=%v", t.ID, err)
-			writeErr(w, http.StatusInternalServerError, "could not credit top-up")
+			log.Printf("[token-purchase] credit failed: tenant=%d err=%v", t.ID, err)
+			writeErr(w, http.StatusInternalServerError, "could not credit token purchase")
 			return
 		}
 		res := map[string]any{"balance_micro": a.tenantBalance(&t), "duplicate": !credited}
@@ -1774,7 +1956,8 @@ func (a *app) routes() http.Handler {
 	mux.HandleFunc("POST /v1/convert", a.handleConvert)
 	mux.HandleFunc("GET /api/tenant", a.handleTenant)
 	// Admin API — superadmin console backend (GATEWAY_ADMIN_KEY).
-	mux.HandleFunc("POST /api/admin/topup", a.handleTopup)
+	mux.HandleFunc("POST /api/admin/topup", a.handleTokenPurchase)
+	mux.HandleFunc("POST /api/admin/token-purchases", a.handleTokenPurchase)
 	mux.HandleFunc("GET /api/admin/subscriptions", a.handleListSubscriptions)
 	mux.HandleFunc("POST /api/admin/subscriptions", a.handleCreateSubscription)
 	mux.HandleFunc("PUT /api/admin/subscriptions/{id}", a.handleUpdateSubscription)
@@ -1783,11 +1966,13 @@ func (a *app) routes() http.Handler {
 	mux.HandleFunc("POST /api/admin/tenants", a.handleCreateTenant)
 	mux.HandleFunc("GET /api/admin/tenants/{id}", a.handleGetTenant)
 	mux.HandleFunc("PUT /api/admin/tenants/{id}", a.handleUpdateTenant)
-	mux.HandleFunc("POST /api/admin/tenants/{id}/topup", a.handleTenantTopup)
+	mux.HandleFunc("POST /api/admin/tenants/{id}/topup", a.handleTenantTokenPurchase)
+	mux.HandleFunc("POST /api/admin/tenants/{id}/token-purchases", a.handleTenantTokenPurchase)
 	mux.HandleFunc("POST /api/admin/tenants/{id}/regenerate-key", a.handleTenantRegenerateKey)
 	mux.HandleFunc("GET /api/admin/tenants/{id}/key", a.handleGetTenantKey)
 	mux.HandleFunc("GET /api/admin/invoices", a.handleInvoices)
 	mux.HandleFunc("POST /api/admin/invoices", a.handleCreateInvoice)
+	mux.HandleFunc("POST /api/admin/invoices/generate-overage", a.handleGenerateOverageInvoices)
 	mux.HandleFunc("GET /api/admin/invoices/{ref}", a.handleGetInvoice)
 	mux.HandleFunc("POST /api/admin/invoices/{ref}/send", a.handleSendInvoice)
 	mux.HandleFunc("POST /api/admin/invoices/{ref}/void", a.handleVoidInvoice)
@@ -2161,7 +2346,7 @@ func billingRefBase(keys ...string) string {
 }
 
 // handleListBillingEvents lets the operator see tenant-submitted proofs and
-// idempotent top-ups awaiting approval or already credited.
+// idempotent token purchases awaiting approval or already credited.
 func (a *app) handleListBillingEvents(w http.ResponseWriter, r *http.Request) {
 	if !a.requireAdmin(w, r) {
 		return
@@ -2525,6 +2710,7 @@ func (a *app) handleCreateInvoice(w http.ResponseWriter, r *http.Request) {
 		Ref:               ref,
 		TenantID:          t.ID,
 		Status:            invoiceStatusDraft,
+		Kind:              invoiceKindManual,
 		Currency:          currency,
 		AmountMicro:       amount,
 		ExchangeRate:      effectiveRate,
@@ -2661,10 +2847,36 @@ func (a *app) handleVoidInvoice(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"invoice": inv, "changed": changed})
 }
 
-// markInvoicePaid credits the tenant exactly once and changes the invoice in a
-// single transaction. IDR invoices credit their frozen micro-USD equivalent;
-// USD invoices credit their face amount. The ledger unique index plus the
-// credited invoice/transaction guard stop retries and stale proofs doubling.
+func (a *app) settleEventTx(tx *gorm.DB, tenantID uint, externalRef, kind string, amount int64, extra BillingEvent) (BillingEvent, bool, error) {
+	now := time.Now().UTC()
+	ev := BillingEvent{
+		TenantID:      tenantID,
+		ExternalRef:   externalRef,
+		Kind:          kind,
+		AmountMicro:   amount,
+		Status:        billingStatusCredited,
+		InvoiceRef:    extra.InvoiceRef,
+		TransactionID: extra.TransactionID,
+		ProofURL:      extra.ProofURL,
+		Note:          extra.Note,
+		CreditedAt:    &now,
+	}
+	ins := tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "external_ref"}}, DoNothing: true}).Create(&ev)
+	if ins.Error != nil {
+		return BillingEvent{}, false, ins.Error
+	}
+	if ins.RowsAffected == 1 {
+		return ev, true, nil
+	}
+	if err := tx.Where("external_ref = ?", externalRef).First(&ev).Error; err != nil {
+		return BillingEvent{}, false, err
+	}
+	return ev, false, nil
+}
+
+// markInvoicePaid settles or credits an invoice exactly once in a single
+// transaction. Manual/subscription prepaid invoices credit token balance.
+// Overage invoices settle postpaid debt and must not credit prepaid balance.
 func (a *app) markInvoicePaid(ref, transactionID, proofURL, note string) (Invoice, bool, int64, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -2681,7 +2893,10 @@ func (a *app) markInvoicePaid(ref, transactionID, proofURL, note string) (Invoic
 		if inv.Status != invoiceStatusDraft && inv.Status != invoiceStatusSent {
 			return errInvoiceNotPayable
 		}
-		if inv.CreditAmountMicro <= 0 {
+		if inv.Kind == "" {
+			inv.Kind = invoiceKindManual
+		}
+		if inv.CreditAmountMicro <= 0 && inv.Kind != invoiceKindOverage {
 			credit, rate, err := invoiceCreditAmount(inv.AmountMicro, inv.Currency, inv.ExchangeRate)
 			if err != nil {
 				return err
@@ -2699,36 +2914,230 @@ func (a *app) markInvoicePaid(ref, transactionID, proofURL, note string) (Invoic
 			ProofURL:      strings.TrimSpace(proofURL),
 			Note:          invoiceAuditNote(strings.TrimSpace(note), inv),
 		}
-		ev, fresh, err := a.creditEventTx(tx, inv.TenantID, externalRef, billingKindInvoice, inv.CreditAmountMicro, extra)
+		var ev BillingEvent
+		var fresh bool
+		var err error
+		if inv.Kind == invoiceKindOverage {
+			amt := inv.SettlementAmountMicro
+			if amt <= 0 {
+				amt = inv.CreditAmountMicro
+			}
+			if amt <= 0 {
+				amt = inv.AmountMicro
+			}
+			ev, fresh, err = a.settleEventTx(tx, inv.TenantID, externalRef, billingKindDebtSettlement, amt, extra)
+		} else {
+			ev, fresh, err = a.creditEventTx(tx, inv.TenantID, externalRef, billingKindInvoice, inv.CreditAmountMicro, extra)
+		}
 		if err != nil {
 			return err
 		}
-		if !fresh && (ev.TenantID != inv.TenantID || ev.AmountMicro != inv.CreditAmountMicro) {
+		expectedAmt := inv.CreditAmountMicro
+		if inv.Kind == invoiceKindOverage {
+			expectedAmt = inv.SettlementAmountMicro
+			if expectedAmt <= 0 {
+				expectedAmt = inv.CreditAmountMicro
+			}
+			if expectedAmt <= 0 {
+				expectedAmt = inv.AmountMicro
+			}
+		}
+		if !fresh && (ev.TenantID != inv.TenantID || ev.AmountMicro != expectedAmt) {
 			return fmt.Errorf("%w with a different amount", errAlreadyCredited)
 		}
 		eventID := ev.ID
 		now := time.Now().UTC()
+		updates := map[string]any{
+			"status":           invoiceStatusPaid,
+			"paid_at":          now,
+			"billing_event_id": eventID,
+		}
 		res := tx.Model(&Invoice{}).
 			Where("id = ? AND status IN ?", inv.ID, []string{invoiceStatusDraft, invoiceStatusSent}).
-			Updates(map[string]any{
-				"status":           invoiceStatusPaid,
-				"paid_at":          now,
-				"billing_event_id": eventID,
-			})
+			Updates(updates)
 		if res.Error != nil {
 			return res.Error
 		}
 		if res.RowsAffected == 0 {
-			// The invoice left the payable window after the load. Return an
-			// error so the credit insert and balance update roll back instead
-			// of paying a void/invalid invoice.
 			return fmt.Errorf("invoice changed before payment: %w", errInvoiceNotPayable)
+		}
+		if inv.Kind == invoiceKindOverage {
+			tx.Model(&UsageRecord{}).
+				Where("tenant_id = ? AND billed_invoice_id = ? AND charge_status = ?", inv.TenantID, inv.ID, chargeStatusPostpaid).
+				Update("billed_at", now)
 		}
 		inv.Status, inv.PaidAt, inv.BillingEventID = invoiceStatusPaid, &now, &eventID
 		changed = fresh
 		return nil
 	})
 	return inv, changed, a.tenantBalanceByID(inv.TenantID), err
+}
+
+func (a *app) monthBoundsUTC(t time.Time) (start, end time.Time, period string) {
+	u := t.UTC()
+	start = time.Date(u.Year(), u.Month(), 1, 0, 0, 0, 0, time.UTC)
+	end = start.AddDate(0, 1, 0)
+	period = start.Format("2006-01")
+	return
+}
+
+type overageAgg struct {
+	Model        string
+	Kind         string
+	InputTokens  int64
+	OutputTokens int64
+	AmountMicro  int64
+	Calls        int64
+}
+
+func (a *app) generateOverageInvoiceForTenant(tenant Tenant, period time.Time) (*Invoice, bool, error) {
+	start, end, periodKey := a.monthBoundsUTC(period)
+	ref := fmt.Sprintf("OVG-%d-%s", tenant.ID, periodKey)
+
+	var existing Invoice
+	err := a.db.Where("ref = ?", ref).First(&existing).Error
+	if err == nil {
+		a.attachTenantNames([]Invoice{existing})
+		return &existing, false, nil
+	}
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, false, err
+	}
+
+	var aggs []overageAgg
+	if err := a.db.Model(&UsageRecord{}).
+		Select("model, kind, COALESCE(SUM(input_tokens),0) as input_tokens, COALESCE(SUM(output_tokens),0) as output_tokens, COALESCE(SUM(attempted_cost_micro - cost_micro),0) as amount_micro, COUNT(*) as calls").
+		Where("tenant_id = ? AND charge_status = ? AND billed_invoice_id IS NULL AND created_at >= ? AND created_at < ?", tenant.ID, chargeStatusPostpaid, start, end).
+		Group("model, kind").
+		Order("model asc, kind asc").
+		Scan(&aggs).Error; err != nil {
+		return nil, false, err
+	}
+
+	var total int64
+	lines := make([]InvoiceLine, 0, len(aggs))
+	for _, g := range aggs {
+		if g.AmountMicro <= 0 {
+			continue
+		}
+		total += g.AmountMicro
+		desc := fmt.Sprintf("Postpaid overage %s %s (%s): in=%d out=%d calls=%d", periodKey, g.Model, g.Kind, g.InputTokens, g.OutputTokens, g.Calls)
+		lines = append(lines, InvoiceLine{Description: desc, Quantity: 1, UnitAmountMicro: g.AmountMicro, AmountMicro: g.AmountMicro})
+	}
+	if total <= 0 || len(lines) == 0 {
+		return nil, false, nil
+	}
+
+	var created *Invoice
+	err = a.db.Transaction(func(tx *gorm.DB) error {
+		var dup Invoice
+		if err := tx.Where("ref = ?", ref).First(&dup).Error; err == nil {
+			created = &dup
+			return nil
+		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+
+		inv := Invoice{
+			Ref:                   ref,
+			TenantID:              tenant.ID,
+			Status:                invoiceStatusDraft,
+			Kind:                  invoiceKindOverage,
+			Currency:              invoiceCurrencyUSD,
+			AmountMicro:           total,
+			ExchangeRate:          1,
+			CreditAmountMicro:     0,
+			SettlementAmountMicro: total,
+			PeriodStart:           start.Format("2006-01-02"),
+			PeriodEnd:             end.AddDate(0, 0, -1).Format("2006-01-02"),
+			Lines:                 lines,
+			Note:                  fmt.Sprintf("Postpaid token overage for %s", periodKey),
+		}
+		if err := tx.Create(&inv).Error; err != nil {
+			return err
+		}
+		res := tx.Model(&UsageRecord{}).
+			Where("tenant_id = ? AND charge_status = ? AND billed_invoice_id IS NULL AND created_at >= ? AND created_at < ?", tenant.ID, chargeStatusPostpaid, start, end).
+			Updates(map[string]any{"billed_invoice_id": inv.ID})
+		if res.Error != nil {
+			return res.Error
+		}
+		created = &inv
+		return nil
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	if created == nil {
+		return nil, false, nil
+	}
+	changed := created.Ref == ref && created.Status == invoiceStatusDraft
+	// if it was pre-existing, changed should be false
+	var check Invoice
+	if err := a.db.Where("ref = ?", ref).First(&check).Error; err == nil {
+		// treat as changed only when we just created it (no billed records before?) best-effort: compare CreatedAt
+		changed = check.CreatedAt.After(time.Now().Add(-2*time.Second))
+		created = &check
+	}
+	a.attachTenantNames([]Invoice{*created})
+	return created, changed, nil
+}
+
+func (a *app) handleGenerateOverageInvoices(w http.ResponseWriter, r *http.Request) {
+	if !a.requireAdmin(w, r) {
+		return
+	}
+	var req struct {
+		Period   string `json:"period"` // YYYY-MM, defaults to previous month
+		TenantID uint   `json:"tenant_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		writeErr(w, http.StatusBadRequest, "bad body")
+		return
+	}
+	period := time.Now().UTC().AddDate(0, -1, 0)
+	if strings.TrimSpace(req.Period) != "" {
+		p, err := time.Parse("2006-01", strings.TrimSpace(req.Period))
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "period must be YYYY-MM")
+			return
+		}
+		period = p
+	}
+	q := a.db.Model(&Tenant{}).Preload("Subscription").Where("enabled = ?", true)
+	if req.TenantID != 0 {
+		q = q.Where("id = ?", req.TenantID)
+	}
+	var tenants []Tenant
+	if err := q.Find(&tenants).Error; err != nil {
+		writeErr(w, http.StatusInternalServerError, "could not list tenants")
+		return
+	}
+	created := []Invoice{}
+	skipped := 0
+	for _, t := range tenants {
+		sub := t.Subscription
+		if sub == nil || sub.BillingMode != billingModePostpaidOverage {
+			continue
+		}
+		inv, changed, err := a.generateOverageInvoiceForTenant(t, period)
+		if err != nil {
+			log.Printf("[invoices] overage generate failed tenant=%d period=%s err=%v", t.ID, period.Format("2006-01"), err)
+			writeErr(w, http.StatusInternalServerError, "could not generate overage invoices")
+			return
+		}
+		if inv == nil {
+			skipped++
+			continue
+		}
+		if changed {
+			created = append(created, *inv)
+		} else {
+			// existing or unchanged - still report as existing? keep simple
+			created = append(created, *inv)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": created, "period": period.Format("2006-01"), "skipped": skipped})
 }
 
 func (a *app) handleMarkInvoicePaid(w http.ResponseWriter, r *http.Request) {

@@ -106,10 +106,10 @@
       $("manualInvoiceRows").innerHTML = rows.length
         ? rows.map(inv=>{
             const ref = escapeHtml(inv.ref);
-            const credit = inv.credit_amount_micro != null ? inv.credit_amount_micro : inv.amount_micro;
-            return '<tr><td><code>'+ref+'</code></td><td>'+escapeHtml(inv.tenant_name||names.get(inv.tenant_id)||("Tenant "+inv.tenant_id))+'</td><td>'+escapeHtml((inv.period_start||"")+(inv.period_end?" → "+inv.period_end:""))+'</td><td>'+escapeHtml(fmtAmount(inv.amount_micro, inv.currency))+'</td><td>'+escapeHtml(fmtMicro(credit))+'</td><td>'+invoiceStatusBadge(inv.status)+'</td><td>'+(inv.billing_event_id?'<code>#'+escapeHtml(inv.billing_event_id)+'</code>':'<span class="muted">—</span>')+'</td><td class="right"><button class="ghost" data-act="invprint" data-ref="'+ref+'">Print</button> '+(inv.status==="draft"?'<button class="ghost" data-act="invsend" data-ref="'+ref+'">Send</button>':'')+(inv.status==="draft"||inv.status==="sent"?' <button class="act" data-act="invpaid" data-ref="'+ref+'">Mark paid</button> <button class="danger" data-act="invvoid" data-ref="'+ref+'">Void</button>':'')+'</td></tr>';
+            const usd = inv.kind === 'overage' ? (inv.settlement_amount_micro||inv.amount_micro||0) : (inv.credit_amount_micro != null ? inv.credit_amount_micro : inv.amount_micro);
+            return '<tr><td><code>'+ref+'</code></td><td>'+escapeHtml(inv.tenant_name||names.get(inv.tenant_id)||("Tenant "+inv.tenant_id))+'</td><td>'+escapeHtml(inv.kind||'manual')+'</td><td>'+escapeHtml((inv.period_start||"")+(inv.period_end?" → "+inv.period_end:""))+'</td><td>'+escapeHtml(fmtAmount(inv.amount_micro, inv.currency))+'</td><td>'+escapeHtml(fmtMicro(usd))+'</td><td>'+invoiceStatusBadge(inv.status)+'</td><td>'+(inv.billing_event_id?'<code>#'+escapeHtml(inv.billing_event_id)+'</code>':'<span class="muted">—</span>')+'</td><td class="right"><button class="ghost" data-act="invprint" data-ref="'+ref+'">Print</button> '+(inv.status==="draft"?'<button class="ghost" data-act="invsend" data-ref="'+ref+'">Send</button>':'')+(inv.status==="draft"||inv.status==="sent"?' <button class="act" data-act="invpaid" data-ref="'+ref+'">'+(inv.kind==='overage'?'Mark settled':'Mark paid')+'</button> <button class="danger" data-act="invvoid" data-ref="'+ref+'">Void</button>':'')+'</td></tr>';
           }).join("")
-        : '<tr><td colspan="8" class="muted">No manual invoices yet.</td></tr>';
+        : '<tr><td colspan="9" class="muted">No manual invoices yet.</td></tr>';
     }catch(e){
       $("manualInvoiceRows").innerHTML = '<tr><td colspan="8" class="muted">Error: '+escapeHtml(e.message)+'</td></tr>';
     }
@@ -142,6 +142,16 @@
       await api("/api/admin/invoices", "POST", body);
       $("iRef").value = ""; $("iAmount").value = ""; $("iLines").value = ""; $("iNote").value = "";
       await loadInvoices();
+    }catch(e){ alert(e.message); }
+  };
+
+  window.generateOverageInvoices = async function(){
+    try{
+      const period = ($("overagePeriod").value || "").trim();
+      const body = period ? {period} : {};
+      const r = await api('/api/admin/invoices/generate-overage','POST',body);
+      await loadInvoices();
+      alert('Generated/loaded '+((r.data||[]).length)+' overage invoices for '+(r.period||period||'previous month')+'.');
     }catch(e){ alert(e.message); }
   };
 
@@ -269,7 +279,10 @@
     subs = d.data||[];
     const sel = $("tSub");
     sel.innerHTML = '<option value="">(none / unlimited)</option>' + subs.map(s=>'<option value="'+escapeHtml(s.id)+'">'+escapeHtml(s.name)+'</option>').join("");
-    $("subRows").innerHTML = subs.map(s=>'<tr><td><strong>'+escapeHtml(s.name)+'</strong></td><td>'+allotmentPill(s.monthly_input_tokens)+'</td><td>'+allotmentPill(s.monthly_output_tokens)+'</td><td class="right"><button class="ghost" data-act="esub" data-id="'+escapeHtml(s.id)+'">Edit</button> <button class="danger" data-act="dsub" data-id="'+escapeHtml(s.id)+'">Delete</button></td></tr>').join("");
+    $("subRows").innerHTML = subs.map(s=>{
+      const mode = s.billing_mode === "postpaid_overage" ? '<span class="pill lim">postpaid overage</span>' : '<span class="pill unlim">prepaid</span>';
+      return '<tr><td><strong>'+escapeHtml(s.name)+'</strong></td><td>'+mode+'</td><td>'+allotmentPill(s.monthly_input_tokens)+'</td><td>'+allotmentPill(s.monthly_output_tokens)+'</td><td>'+escapeHtml(fmtMicro(s.overage_credit_limit_micro||0))+'</td><td class="right"><button class="ghost" data-act="esub" data-id="'+escapeHtml(s.id)+'">Edit</button> <button class="danger" data-act="dsub" data-id="'+escapeHtml(s.id)+'">Delete</button></td></tr>';
+    }).join("");
   }
   window.loadSubs = loadSubs;
 
@@ -282,7 +295,9 @@
       const capIn = sub?sub.monthly_input_tokens:0, capOut = sub?sub.monthly_output_tokens:0;
       const on = t.enabled?'<span class="badge on">enabled</span>':'<span class="badge off">disabled</span>';
       const subOpts = '<option value=""'+(!sub?" selected":"")+'>(none)</option>'+subs.map(s=>'<option value="'+escapeHtml(s.id)+'"'+(sub&&sub.id===s.id?" selected":"")+'>'+escapeHtml(s.name)+'</option>').join("");
-      return '<tr><td><strong>'+escapeHtml(t.name)+'</strong><br>'+on+'</td><td><select style="width:auto;padding:4px 6px;font-size:12px" data-act="csub" data-id="'+escapeHtml(t.id)+'">'+subOpts+'</select></td><td><div class="muted">in</div>'+tokenBar(u.input_tokens,capIn)+'<div class="muted" style="margin-top:6px">out</div>'+tokenBar(u.output_tokens,capOut)+'</td><td><strong>'+escapeHtml(fmtMicro(t.balance_micro))+'</strong><br><span class="muted">'+escapeHtml(fmtMicro(u.cost_micro))+' used</span></td><td class="right"><button class="ghost" data-act="showkey" data-id="'+escapeHtml(t.id)+'">Show key</button> <button class="ghost" data-act="top" data-id="'+escapeHtml(t.id)+'">Top up</button> <button class="ghost" data-act="regen" data-id="'+escapeHtml(t.id)+'">Regenerate key</button> <button class="ghost" data-act="edit" data-id="'+escapeHtml(t.id)+'">Edit</button> <button class="ghost" data-act="detail" data-id="'+escapeHtml(t.id)+'">Details</button></td></tr>';
+      const mode = (t.billing_mode === 'postpaid_overage') ? '<span class="pill lim">postpaid overage</span>' : '<span class="pill unlim">prepaid</span>';
+      const debt = (t.unbilled_postpaid_micro||0) > 0 ? '<br><span class="muted">unbilled overage '+escapeHtml(fmtMicro(t.unbilled_postpaid_micro))+'</span>' : '';
+      return '<tr><td><strong>'+escapeHtml(t.name)+'</strong><br>'+on+' '+mode+'</td><td><select style="width:auto;padding:4px 6px;font-size:12px" data-act="csub" data-id="'+escapeHtml(t.id)+'">'+subOpts+'</select></td><td><div class="muted">in</div>'+tokenBar(u.input_tokens,capIn)+'<div class="muted" style="margin-top:6px">out</div>'+tokenBar(u.output_tokens,capOut)+'</td><td><strong>'+escapeHtml(fmtMicro(t.balance_micro))+'</strong><br><span class="muted">'+escapeHtml(fmtMicro(u.cost_micro))+' used</span>'+debt+'</td><td class="right"><button class="ghost" data-act="showkey" data-id="'+escapeHtml(t.id)+'">Show key</button> <button class="ghost" data-act="top" data-id="'+escapeHtml(t.id)+'">Credit tokens</button> <button class="ghost" data-act="regen" data-id="'+escapeHtml(t.id)+'">Regenerate key</button> <button class="ghost" data-act="edit" data-id="'+escapeHtml(t.id)+'">Edit</button> <button class="ghost" data-act="detail" data-id="'+escapeHtml(t.id)+'">Details</button></td></tr>';
     }).join("");
   }
   window.loadTenants = loadTenants;
@@ -354,8 +369,15 @@
   };
   window.createSub = async function(){
     const name = $("sName").value.trim(); if(!name){alert("name required");return;}
-    await api("/api/admin/subscriptions","POST",{name, monthly_input_tokens:parseInt($("sIn").value||"0",10), monthly_output_tokens:parseInt($("sOut").value||"0",10)});
-    $("sName").value=""; await refreshAll();
+    await api("/api/admin/subscriptions","POST",{
+      name,
+      billing_mode: $("sMode").value || "prepaid",
+      monthly_input_tokens: parseInt($("sIn").value||"0",10),
+      monthly_output_tokens: parseInt($("sOut").value||"0",10),
+      monthly_fee_micro: parseInt($("sFee").value||"0",10),
+      overage_credit_limit_micro: parseInt($("sOverLimit").value||"0",10)
+    });
+    $("sName").value=""; $("sFee").value="0"; $("sOverLimit").value="0"; await refreshAll();
   };
 
   function refreshAll(){ loadSubs().then(loadTenants); }
@@ -366,7 +388,7 @@
     if(!btn) return;
     const act = btn.dataset.act, id = parseInt(btn.dataset.id,10);
     if(act && act.indexOf("inv") === 0){ invoiceAction(act, btn.dataset.ref); return; }
-    if(act==="top") topup(id);
+    if(act==="top") tokenPurchase(id);
     if(act==="showkey") showTenantKey(id);
     if(act==="regen") regenKey(id);
     if(act==="edit") editTenant(id);
@@ -380,14 +402,14 @@
   });
 
   async function changeTenantSub(id,val){ const body = val===""?{clear_subscription:true}:{subscription_id:parseInt(val,10)}; try{await api("/api/admin/tenants/"+id,"PUT",body); await loadTenants();}catch(ex){alert(ex.message);} }
-  function topup(id){ const t=tenants.find(x=>x.id===id); const amt=prompt("Top up "+(t?t.name:id)+" by (micro-USD):","1000000"); if(amt===null)return; const n=parseInt(amt,10); if(!(n>0)){alert("amount_micro must be positive");return;} const key=(window.crypto&&crypto.randomUUID)?crypto.randomUUID():("console-"+Date.now()+"-"+Math.random().toString(36).slice(2)); api("/api/admin/tenants/"+id+"/topup","POST",{amount_micro:n,idempotency_key:key}).then(loadTenants).catch(ex=>alert(ex.message)); }
+  function tokenPurchase(id){ const t=tenants.find(x=>x.id===id); const amt=prompt("Credit token purchase for "+(t?t.name:id)+" (micro-USD, 1,000,000 = $1.00):","1000000"); if(amt===null)return; const n=parseInt(amt,10); if(!(n>0)){alert("amount_micro must be positive");return;} const key=(window.crypto&&crypto.randomUUID)?crypto.randomUUID():("console-"+Date.now()+"-"+Math.random().toString(36).slice(2)); api("/api/admin/tenants/"+id+"/token-purchases","POST",{amount_micro:n,idempotency_key:key}).then(loadTenants).catch(ex=>alert(ex.message)); }
   async function regenKey(id){ const t=tenants.find(x=>x.id===id); if(!confirm("Regenerate API key for "+(t?t.name:id)+"? The current key stops working immediately."))return; const r=await api("/api/admin/tenants/"+id+"/regenerate-key","POST"); showKeyFor(r.name||(t?t.name:("Tenant "+id)), r.key); await loadTenants(); }
   function editTenant(id){ editingId=id; const t=tenants.find(x=>x.id===id); $("eName").value=t.name; $("eEnabled").value=String(t.enabled); $("eOrigins").value=(t.allowed_origins||[]).join("\n"); const sel=$("eSub"); sel.innerHTML='<option value="">(none / unlimited)</option>'+subs.map(s=>'<option value="'+escapeHtml(s.id)+'"'+(t.subscription&&t.subscription.id===s.id?" selected":"")+'>'+escapeHtml(s.name)+'</option>').join(""); $("editModal").classList.add("open"); }
   window.closeModal = function(){ $("editModal").classList.remove("open"); editingId=null; };
   window.saveTenant = async function(){ if(!editingId)return; const body={name:$("eName").value.trim(),enabled:$("eEnabled").value==="true"}; const sid=$("eSub").value; if(sid==="") body.clear_subscription=true; else body.subscription_id=parseInt(sid,10); body.allowed_origins=$("eOrigins").value.split("\n").map(s=>s.trim()).filter(Boolean); await api("/api/admin/tenants/"+editingId,"PUT",body); closeModal(); await loadTenants(); };
-  function editSub(id){ const s=subs.find(x=>x.id===id); $("eSubName").value=s.name; $("eSubIn").value=s.monthly_input_tokens; $("eSubOut").value=s.monthly_output_tokens; editingId=id; $("editSubModal").classList.add("open"); }
+  function editSub(id){ const s=subs.find(x=>x.id===id); $("eSubName").value=s.name; $("eSubMode").value=s.billing_mode||"prepaid"; $("eSubIn").value=s.monthly_input_tokens; $("eSubOut").value=s.monthly_output_tokens; $("eSubFee").value=s.monthly_fee_micro||0; $("eSubOverLimit").value=s.overage_credit_limit_micro||0; editingId=id; $("editSubModal").classList.add("open"); }
   window.closeSubModal = function(){ $("editSubModal").classList.remove("open"); editingId=null; };
-  window.saveSub = function(){ if(!editingId)return; api("/api/admin/subscriptions/"+editingId,"PUT",{name:$("eSubName").value.trim(),monthly_input_tokens:parseInt($("eSubIn").value,10)||0,monthly_output_tokens:parseInt($("eSubOut").value,10)||0}).then(()=>{closeSubModal();refreshAll();}).catch(ex=>alert(ex.message)); };
+  window.saveSub = function(){ if(!editingId)return; api("/api/admin/subscriptions/"+editingId,"PUT",{name:$("eSubName").value.trim(),billing_mode:$("eSubMode").value,monthly_input_tokens:parseInt($("eSubIn").value,10)||0,monthly_output_tokens:parseInt($("eSubOut").value,10)||0,monthly_fee_micro:parseInt($("eSubFee").value,10)||0,overage_credit_limit_micro:parseInt($("eSubOverLimit").value,10)||0}).then(()=>{closeSubModal();refreshAll();}).catch(ex=>alert(ex.message)); };
   async function delSub(id){ if(!confirm("Delete subscription class "+id+"?"))return; await api("/api/admin/subscriptions/"+id,"DELETE"); await refreshAll(); }
 
   window.showDetailTab = function(name){ ["usage","webhooks","alerts"].forEach(n=>{$("tab"+n.charAt(0).toUpperCase()+n.slice(1)).classList.toggle("active",n===name); $("detail"+n.charAt(0).toUpperCase()+n.slice(1)).style.display=n===name?"block":"none";}); if(name==="usage") loadDetailUsage(); if(name==="webhooks") loadDetailWebhooks(); if(name==="alerts") loadDetailAlerts(); };

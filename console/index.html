@@ -71,16 +71,19 @@
           <h2>Add subscription class</h2>
           <div class="form-row">
             <input id="sName" placeholder="Name (e.g. Pro)">
+            <select id="sMode"><option value="prepaid">Prepaid (allotted/bought only)</option><option value="postpaid_overage">Postpaid overage (bill at month end)</option></select>
             <input id="sIn" type="number" placeholder="Monthly input tokens (0 = unlimited)" value="0">
             <input id="sOut" type="number" placeholder="Monthly output tokens (0 = unlimited)" value="0">
+            <input id="sFee" type="number" placeholder="Monthly fee micro-USD" value="0">
+            <input id="sOverLimit" type="number" placeholder="Overage credit limit micro-USD" value="0">
             <button class="act" onclick="createSub()">Create</button>
           </div>
-          <p class="muted">0 = unlimited. The gateway enforces monthly limits.</p>
+          <p class="muted">Prepaid: tenant can only use allotted/bought tokens (429 on allotment, 402 on balance). Postpaid overage: included allotment is guaranteed; overage is allowed within credit limit and billed at month end.</p>
         </div>
         <div class="card">
           <h2>Subscription classes</h2>
           <table>
-            <thead><tr><th>Class</th><th>Input / month</th><th>Output / month</th><th></th></tr></thead>
+            <thead><tr><th>Class</th><th>Mode</th><th>Input / month</th><th>Output / month</th><th>Overage limit</th><th></th></tr></thead>
             <tbody id="subRows"></tbody>
           </table>
         </div>
@@ -113,11 +116,13 @@
           <h2>Manual invoices</h2>
           <div class="form-row" style="margin-top:8px">
             <button class="act" onclick="loadInvoices()">Refresh invoices</button>
+            <input id="overagePeriod" placeholder="YYYY-MM (previous month default)" style="max-width:220px">
+            <button class="ghost" onclick="generateOverageInvoices()">Generate overage invoices</button>
           </div>
           <div style="overflow-x:auto">
             <table>
-              <thead><tr><th>Ref</th><th>Tenant</th><th>Period</th><th>Amount</th><th>Credits (USD)</th><th>Status</th><th>Credit event</th><th class="right">Actions</th></tr></thead>
-              <tbody id="manualInvoiceRows"><tr><td colspan="8" class="muted">Click Refresh to load invoices.</td></tr></tbody>
+              <thead><tr><th>Ref</th><th>Tenant</th><th>Kind</th><th>Period</th><th>Amount</th><th>Credits/Settlement (USD)</th><th>Status</th><th>Credit event</th><th class="right">Actions</th></tr></thead>
+              <tbody id="manualInvoiceRows"><tr><td colspan="9" class="muted">Click Refresh to load invoices.</td></tr></tbody>
             </table>
           </div>
         </div>
@@ -158,11 +163,14 @@
       <div class="modal-header"><h2>Edit Subscription</h2><button class="ghost" onclick="closeSubModal()">✕</button></div>
       <div class="form-row">
         <input id="eSubName" placeholder="Class name">
+        <select id="eSubMode"><option value="prepaid">Prepaid</option><option value="postpaid_overage">Postpaid overage</option></select>
         <input id="eSubIn" type="number" placeholder="Monthly input tokens (0 = unlimited)">
         <input id="eSubOut" type="number" placeholder="Monthly output tokens (0 = unlimited)">
+        <input id="eSubFee" type="number" placeholder="Monthly fee micro-USD">
+        <input id="eSubOverLimit" type="number" placeholder="Overage credit limit micro-USD">
         <button class="act" onclick="saveSub()">Save</button>
       </div>
-      <p class="muted">0 = unlimited.</p>
+      <p class="muted">Postpaid overage requires overage credit limit &gt; 0.</p>
     </div>
   </div>
 

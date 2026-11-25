@@ -95,7 +95,7 @@ credit operations are safe to retry:
   changing `task`; a task override still wins. Estimates are deliberately
   coarse (bytes/4) and actual output is capped, so unusually expensive inputs
   can still settle as `insufficient` and are recorded for reconciliation.
-- Top-ups and payment notifications accept an `idempotency_key`. Repeating the
+- Token purchases and payment notifications accept an `idempotency_key`. Repeating the
   same key never credits twice. `transaction_id` and then `invoice_ref` are
   fallback keys. Tenant proofs and trusted credits use **separate namespaces**
   (`pending:<tenant>:<ref>` vs `credit:<tenant>:<ref>`), so a tenant cannot
@@ -108,13 +108,13 @@ credit operations are safe to retry:
   `GATEWAY_IDR_PER_USD` (default `16000`). `credit_amount_micro` is the resulting
   ledger amount; USD invoices credit 1:1. The console creates drafts, prints a
   browser-ready invoice, sends or voids it, and `mark-paid` credits the prepaid
-  balance exactly once in the same transaction as the `billing_events` row
+  token balance exactly once in the same transaction as the `billing_events` row
   (`credit:<tenant>:invoice:<ref>`). Tenants can read only their own invoice via
   `GET /v1/invoice/{ref}`; only the admin key can issue or pay one.
 
   ```bash
-  # Admin-key credit (credits immediately; retry-safe)
-  curl -X POST http://localhost:8091/api/admin/tenants/1/topup \
+  # Admin-key token credit (credits immediately; retry-safe)
+  curl -X POST http://localhost:8091/api/admin/tenants/1/token-purchases \
     -H "X-API-Key: $GATEWAY_ADMIN_KEY" -H 'Content-Type: application/json' \
     -d '{"amount_micro":1000000,"idempotency_key":"PAY-2026-11-001"}'
 
