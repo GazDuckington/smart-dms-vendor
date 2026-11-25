@@ -1,8 +1,8 @@
 export interface Subscription {
   id: number
   name: string
-  monthly_input_tokens: number
-  monthly_output_tokens: number
+  monthly_input_tokens?: number
+  monthly_output_tokens?: number
   billing_mode: 'prepaid' | 'postpaid_overage' | string
   currency?: string
   monthly_price_micro?: number
