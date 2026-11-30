@@ -55,10 +55,14 @@ export interface BillingEvent {
   id: number
   tenant_id: number
   external_ref: string
+  kind?: string
   invoice_ref?: string
   transaction_id?: string
+  proof_url?: string
   amount_micro: number
   token_credits_micro?: number
   status: string
   note?: string
+  created_at?: string
+  credited_at?: string
 }

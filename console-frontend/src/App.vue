@@ -48,6 +48,13 @@ const fmtN = (n?: number) => {
   return String(v)
 }
 const modeLabel = (m?: string) => m === 'postpaid_overage' ? 'Postpaid (monthly bill)' : 'Prepaid (token packages)'
+// Proof URLs are stored as pasted strings; only allow http(s) links so a tenant
+// cannot turn the console cell into a javascript: link. Other values are shown
+// as plain text for copy/paste.
+const proofHref = (value?: string) => {
+  try { return ['http:', 'https:'].includes(new URL(String(value || '')).protocol) ? String(value) : '' }
+  catch { return '' }
+}
 
 async function refreshAll() {
   busy.value = true; err.value = ''
@@ -389,11 +396,11 @@ onMounted(() => { if (authed.value) refreshAll() })
           </div>
 
           <div>
-            <h3 class="font-medium mb-2">Pending payment proofs / billing events</h3>
-            <div class="overflow-x-auto rounded-lg border"><table class="min-w-full text-sm"><thead class="bg-slate-50 text-xs uppercase text-slate-500"><tr><th class="px-3 py-2">Tenant</th><th class="px-3 py-2">External ref</th><th class="px-3 py-2">Invoice</th><th class="px-3 py-2">Amount</th><th class="px-3 py-2">Credits</th><th class="px-3 py-2">Status</th><th class="px-3 py-2 text-right">Action</th></tr></thead>
+            <h3 class="font-medium mb-2">Payment proofs / billing events</h3>
+            <div class="overflow-x-auto rounded-lg border"><table class="min-w-full text-sm"><thead class="bg-slate-50 text-xs uppercase text-slate-500"><tr><th class="px-3 py-2">Tenant</th><th class="px-3 py-2">External ref</th><th class="px-3 py-2">Invoice</th><th class="px-3 py-2">Amount</th><th class="px-3 py-2">Credits</th><th class="px-3 py-2">Status</th><th class="px-3 py-2">Proof</th><th class="px-3 py-2 text-right">Action</th></tr></thead>
               <tbody class="divide-y bg-white">
-                <tr v-for="ev in events" :key="ev.id"><td class="px-3 py-2">{{ tenants.find(t=>t.id===ev.tenant_id)?.name || ev.tenant_id }}</td><td class="px-3 py-2"><code>{{ ev.external_ref }}</code></td><td class="px-3 py-2">{{ ev.invoice_ref || '—' }}</td><td class="px-3 py-2">{{ fmtRp(ev.amount_micro) }}</td><td class="px-3 py-2">{{ fmtCredits(ev.token_credits_micro) }}</td><td class="px-3 py-2"><Badge :variant="ev.status==='credited'?'secondary':'outline'">{{ ev.status }}</Badge></td><td class="px-3 py-2 text-right"><Button v-if="ev.status==='pending'" size="sm" @click="approveEvent(ev.id)">Approve</Button><span v-else class="text-slate-400">—</span></td></tr>
-                <tr v-if="events.length===0"><td colspan="7" class="px-3 py-8 text-center text-slate-500">No billing events.</td></tr>
+                <tr v-for="ev in events" :key="ev.id"><td class="px-3 py-2">{{ tenants.find(t=>t.id===ev.tenant_id)?.name || ev.tenant_id }}</td><td class="px-3 py-2"><code>{{ ev.external_ref }}</code></td><td class="px-3 py-2">{{ ev.invoice_ref || '—' }}</td><td class="px-3 py-2">{{ fmtRp(ev.amount_micro) }}</td><td class="px-3 py-2">{{ fmtCredits(ev.token_credits_micro) }}</td><td class="px-3 py-2"><Badge :variant="ev.status==='credited'?'secondary':'outline'">{{ ev.status }}</Badge></td><td class="px-3 py-2"><div class="max-w-[16rem] space-y-0.5"><a v-if="proofHref(ev.proof_url)" :href="proofHref(ev.proof_url)" target="_blank" rel="noopener noreferrer" class="text-blue-600 underline">View proof</a><code v-else-if="ev.proof_url" class="block break-all text-[11px] text-slate-500">{{ ev.proof_url }}</code><span v-else class="text-slate-400">—</span><div v-if="ev.transaction_id" class="max-w-[16rem] truncate text-[11px] text-slate-500" :title="ev.transaction_id">Tx: {{ ev.transaction_id }}</div><div v-if="ev.note" class="max-w-[16rem] truncate text-[11px] text-slate-500" :title="ev.note">Note: {{ ev.note }}</div></div></td><td class="px-3 py-2 text-right"><Button v-if="ev.status==='pending'" size="sm" @click="approveEvent(ev.id)">Approve</Button><span v-else class="text-slate-400">—</span></td></tr>
+                <tr v-if="events.length===0"><td colspan="8" class="px-3 py-8 text-center text-slate-500">No billing events.</td></tr>
               </tbody></table></div>
           </div>
 
