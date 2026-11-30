@@ -434,6 +434,47 @@ func TestTenantProofCannotPoisonAdminCreditKey(t *testing.T) {
 	}
 }
 
+func TestCreateInvoiceAutoGeneratesRef(t *testing.T) {
+	a, tenant := testApp(t, nil)
+	r := a.routes()
+	body := map[string]any{"tenant_id": tenant.ID, "currency": "IDR", "amount_micro": 1_000_000}
+
+	refs := make([]string, 0, 2)
+	for i := 0; i < 2; i++ {
+		w := doJSON(t, r, "POST", "/api/admin/invoices", a.adminKey, body)
+		if w.Code != http.StatusCreated {
+			t.Fatalf("create %d = %d, body=%s", i, w.Code, w.Body.String())
+		}
+		var inv Invoice
+		if err := json.Unmarshal(w.Body.Bytes(), &inv); err != nil {
+			t.Fatal(err)
+		}
+		if !invoiceRefRE.MatchString(inv.Ref) {
+			t.Fatalf("ref %q does not match invoiceRefRE", inv.Ref)
+		}
+		if inv.Status != invoiceStatusDraft || inv.TenantID != tenant.ID || inv.TokenCreditsMicro != 1_000_000 {
+			t.Fatalf("invoice = %+v", inv)
+		}
+		refs = append(refs, inv.Ref)
+	}
+	if refs[0] == refs[1] {
+		t.Fatalf("two blank-ref invoices got the same ref %q", refs[0])
+	}
+	var count int64
+	if err := a.db.Model(&Invoice{}).Where("tenant_id = ?", tenant.ID).Count(&count).Error; err != nil {
+		t.Fatal(err)
+	}
+	if count != 2 {
+		t.Fatalf("invoice count = %d, want 2", count)
+	}
+
+	// Explicit invalid refs are still rejected with the original guidance.
+	bad := map[string]any{"ref": "!!", "tenant_id": tenant.ID, "currency": "IDR", "amount_micro": 1000}
+	if w := doJSON(t, r, "POST", "/api/admin/invoices", a.adminKey, bad); w.Code != http.StatusBadRequest {
+		t.Fatalf("invalid explicit ref = %d, want 400 (body=%s)", w.Code, w.Body.String())
+	}
+}
+
 func TestManualInvoiceLifecycle(t *testing.T) {
 	a, tenant := testApp(t, nil)
 	r := a.routes()

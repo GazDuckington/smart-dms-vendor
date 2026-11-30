@@ -396,6 +396,33 @@ const (
 // them short, readable and free of characters that need escaping.
 var invoiceRefRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{2,127}$`)
 
+// generatedInvoiceRef produces a readable, URL-safe ref when the operator
+// leaves the field blank. The random suffix keeps same-second creations apart;
+// the DB check in autoInvoiceRef handles the remaining collision risk.
+func generatedInvoiceRef() string {
+	suffix := make([]byte, 6)
+	if _, err := rand.Read(suffix); err != nil {
+		return fmt.Sprintf("INV-%d", time.Now().UTC().UnixNano())
+	}
+	return fmt.Sprintf("INV-%s-%s", time.Now().UTC().Format("20060102-150405"), base64.RawURLEncoding.EncodeToString(suffix))
+}
+
+// autoInvoiceRef returns a generated ref that is not already in use.
+func (a *app) autoInvoiceRef() (string, error) {
+	for i := 0; i < 10; i++ {
+		ref := generatedInvoiceRef()
+		var existing Invoice
+		err := a.db.Where("ref = ?", ref).First(&existing).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return ref, nil
+		}
+		if err != nil {
+			return "", err
+		}
+	}
+	return "", errors.New("could not generate a unique invoice ref")
+}
+
 // creditEventTx inserts a unique credited event and adds its amount to the
 // tenant inside the caller's transaction. A repeated external ref is a no-op,
 // so retried token purchases, payment notifications and invoice payments cannot credit
@@ -2560,7 +2587,15 @@ func (a *app) handleCreateInvoice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ref := strings.TrimSpace(req.Ref)
-	if !invoiceRefRE.MatchString(ref) {
+	if ref == "" {
+		generated, err := a.autoInvoiceRef()
+		if err != nil {
+			log.Printf("[invoices] ref generation failed: %v", err)
+			writeErr(w, http.StatusInternalServerError, "could not generate invoice ref")
+			return
+		}
+		ref = generated
+	} else if !invoiceRefRE.MatchString(ref) {
 		writeErr(w, http.StatusBadRequest, "ref must be 3-128 characters: letters, digits, '.', '_', ':', '-'")
 		return
 	}

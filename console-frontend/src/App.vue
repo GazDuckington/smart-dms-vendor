@@ -372,7 +372,7 @@ onMounted(() => { if (authed.value) refreshAll() })
         <CardContent class="space-y-6">
           <div class="grid gap-3 md:grid-cols-4 items-end">
             <div class="space-y-1"><Label>Tenant</Label><select v-model="newInv.tenant_id" class="h-10 w-full rounded-md border border-input bg-background px-3 text-sm"><option value="">Select tenant</option><option v-for="t in tenants" :key="t.id" :value="String(t.id)">{{ t.name }}</option></select></div>
-            <div class="space-y-1"><Label>Invoice ref</Label><Input v-model="newInv.ref" placeholder="INV-2026-001 (optional)" /></div>
+            <div class="space-y-1"><Label>Invoice ref</Label><Input v-model="newInv.ref" placeholder="auto-generated if blank (e.g. INV-2026-001)" /></div>
             <div class="space-y-1"><Label>Amount (Rp)</Label><Input v-model.number="newInv.amountRp" type="number" min="0" /></div>
             <div class="space-y-1"><Label>Due date</Label><Input v-model="newInv.due_date" type="date" /></div>
             <div class="space-y-1"><Label>Period start</Label><Input v-model="newInv.period_start" type="date" /></div>
