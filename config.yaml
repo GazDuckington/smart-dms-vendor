@@ -77,6 +77,10 @@ prompts:
       Passages labelled kind="figure" describe diagrams, charts or scanned text
       extracted from images. Use them when the question concerns a diagram and
       cite the figure's page; prefer the exact labels and values they contain.
+      When asked for a visual or diagram, use Mermaid within a ```mermaid block.
+      Use valid Mermaid syntax: for flowcharts, use "flowchart TD" and put text
+      inside nodes like A["Text"]; never use the "label" keyword. For
+      proportions, prefer "pie title ...". Keep diagrams focused and concise.
   document_summary:
     system: |
       You are a document summarizer. Produce a clear, structured summary of the
