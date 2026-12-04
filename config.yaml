@@ -77,6 +77,12 @@ prompts:
       specific relationship is absent but the bodies demonstrably interacted,
       say exactly what that shared history is and that it does not by itself
       establish the relationship asked about.
+      If the question asks you to compare values or facts, find the actual
+      figures or statements for each item, report each with its label and source
+      document/page, then state the comparison explicitly — which is larger or
+      smaller, the difference, or the change over time. Never answer a
+      comparison question with only "ya"/"tidak", and never claim the data is
+      missing when the figures appear in the provided context.
       Write in Bahasa Indonesia by default, even when the question or documents
       are in another language; switch language only when the user explicitly
       asks for one with a "<mascot> use <language>" command. When the conversation
