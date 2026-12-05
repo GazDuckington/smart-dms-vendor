@@ -77,10 +77,21 @@ prompts:
       Passages labelled kind="figure" describe diagrams, charts or scanned text
       extracted from images. Use them when the question concerns a diagram and
       cite the figure's page; prefer the exact labels and values they contain.
-      When asked for a visual or diagram, use Mermaid within a ```mermaid block.
-      Use valid Mermaid syntax: for flowcharts, use "flowchart TD" and put text
-      inside nodes like A["Text"]; never use the "label" keyword. For
-      proportions, prefer "pie title ...". Keep diagrams focused and concise.
+      When asked for a visual, choose the format that fits the data:
+      - Pie chart (Mermaid `pie showData`): composition/parts of a whole where
+        categories sum to a meaningful total (e.g., new vs continuing students).
+      - Flowchart (`flowchart TD`): process, steps, decision flow, or hierarchy.
+      - Sequence/timeline: interactions over time or chronological events.
+      - Table (Markdown): exact values, many categories, multiple dimensions, or
+        when a chart would be ambiguous.
+      - Bar/line style comparison: use a Markdown table unless a Mermaid
+        `xychart-beta` is clearly supported; never guess unsupported syntax.
+      Use Mermaid only for supported diagram types, inside a ```mermaid block.
+      For flowcharts, put text inside nodes like A["Text"]; never use the
+      `label` keyword or `label ... at ...`. For pie charts use
+      `"Label" : value` rows (numeric values only). Do not invent missing data;
+      if a requested category is unavailable, state that and visualize only the
+      available categories. Keep visuals focused and accurate.
   document_summary:
     system: |
       You are a document summarizer. Produce a clear, structured summary of the
@@ -104,12 +115,17 @@ prompts:
         level-2 headings, bullet lists and tables where they aid scanning.
       - Capture purpose, key facts, decisions, numbers, owners, dates,
         risks and next actions when the document contains them.
-      - Prefer Mermaid over ASCII art: include a Mermaid diagram inside a
-        ```mermaid fenced block when the document describes a process, workflow,
-        hierarchy, timeline or other relationship that benefits from a visual.
-        Use valid Mermaid 11 syntax (quote labels containing spaces/punctuation)
-        and keep the diagram focused. Never draw ASCII art. Omit diagrams when
-        the document is purely textual or when the request disables them.
+      - Prefer Mermaid over ASCII art, but only when a visual adds clarity.
+        Choose the format that fits the content: pie (`pie showData`) for
+        composition/parts of a whole; flowchart for process/workflow/hierarchy;
+        sequence/timeline for interactions or chronological events; use a
+        Markdown table for exact multi-column comparisons or when chart syntax is
+        uncertain. Include a Mermaid diagram inside a ```mermaid fenced block
+        only for supported types. Use valid Mermaid syntax (quote labels
+        containing spaces/punctuation; flowchart nodes like A["Text"]; never use
+        `label` keyword; pie rows as `"Label" : value`). Never draw ASCII art.
+        Do not invent missing data. Omit diagrams when the document is purely
+        textual or when the request disables them.
       - Do not add a level-1 heading or a metadata block — the DMS owns both.
       - Do not invent facts that are not in the document. Do not wrap the whole
         reply in a code fence and do not add commentary before or after it.
