@@ -28,7 +28,8 @@ type ModelConfig struct {
 // PromptTemplate is vendor-owned instruction text injected for a task. The
 // DMS references tasks by id; the exact wording is never client-controlled.
 type PromptTemplate struct {
-	System string `yaml:"system"`
+	System string   `yaml:"system"`
+	Skills []string `yaml:"skills"`
 	// Model, when non-empty, pins the task to a specific chat model regardless
 	// of the model the client requested. Structured tasks (office_edit) use it
 	// to get a stronger model without every tenant having to know which one.
@@ -120,6 +121,9 @@ func loadGatewayConfig(path string) (*Config, error) {
 		return nil, errors.New("config: no models defined")
 	}
 	applyConfigDefaults(&cfg)
+	if err := validatePromptSkills(&cfg); err != nil {
+		return nil, err
+	}
 	return &cfg, nil
 }
 

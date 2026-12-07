@@ -697,8 +697,13 @@ func (a *app) handleChat(w http.ResponseWriter, r *http.Request) {
 		msgs = append(msgs, msg{Role: m0.Role, Content: content})
 	}
 	prompt := ""
-	if tpl.System != "" && !(in.Task == "editor_chat" && editMode) {
-		prompt = tpl.System
+	if !(in.Task == "editor_chat" && editMode) {
+		var err error
+		prompt, err = composeSystemPrompt(tpl)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
 	}
 	if prompt != "" {
 		lastUser := -1

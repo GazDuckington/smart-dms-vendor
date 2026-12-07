@@ -110,6 +110,10 @@ func TestChatMetersAndPrices(t *testing.T) {
 	a, tenant := testApp(t, []ModelConfig{
 		{ID: "gpt-mini", Kind: "chat", Provider: "openai", Price1MInMicro: 150000, Price1MOutMicro: 600000},
 	})
+	a.cfg.Prompts["rag_chat"] = PromptTemplate{
+		System: "You are Smart DMS.",
+		Skills: []string{"markdown-mermaid"},
+	}
 	a.cfg.Providers["openai"] = ProviderConfig{BaseURL: srv.URL, APIKeyEnv: "X"}
 	w := doJSON(t, a.routes(), "POST", "/v1/chat/completions", tenant.Key, map[string]any{
 		"model": "gpt-mini", "task": "rag_chat",
@@ -124,8 +128,8 @@ func TestChatMetersAndPrices(t *testing.T) {
 	choices := resp["choices"].([]any)
 	msg := choices[0].(map[string]any)["message"].(map[string]any)
 	// The gateway must have injected the vendor prompt template.
-	if got := msg["content"].(string); got != "system:You are Smart DMS." {
-		t.Fatalf("content = %q, want prompt-injected reply", got)
+	if got := msg["content"].(string); !strings.Contains(got, "You are Smart DMS.") || !strings.Contains(got, "pie showData") {
+		t.Fatalf("content = %q, want base prompt and configured skill injected", got)
 	}
 	var cur Tenant
 	a.db.First(&cur, tenant.ID)
