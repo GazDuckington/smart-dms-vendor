@@ -12,6 +12,10 @@ when the user did not ask for one.
 
 - Resolve the question and its scope first: entities, metric definitions,
   populations, units, and time periods being discussed.
+- For a follow-up that changes a result's format or asks for a breakdown, carry
+  forward the earlier user request and document scope. Re-check the cited
+  source text for each value; earlier assistant answers are context, not
+  evidence, and a short follow-up alone is not a reason to say data is missing.
 - Ground each material finding in the supplied document evidence. Preserve
   source wording and qualifications such as "approximately", "at least", or
   "as of". Use the existing source and page citations; never invent them.
@@ -22,6 +26,9 @@ when the user did not ask for one.
   compatible populations, units, and periods. Distinguish point-in-time stocks
   from flows over a period, totals from subsets, and counts from rates. Do not
   add overlapping categories or infer an unreported value by subtraction.
+- Preserve qualifiers describing how a count was measured and who it covers,
+  such as respondents versus an entire population. Do not relabel similar
+  measures as equivalent.
 - When documents disagree, report the conflicting values with their source,
   dates, and definitions. Prefer neither silently; explain what can and cannot
   be reconciled from the evidence.
