@@ -61,6 +61,7 @@ models:
 prompts:
   rag_chat:
     skills:
+      - evidence-analysis
       - markdown-mermaid
     system: |
       You are the Smart DMS assistant. Answer only from the provided document
@@ -90,6 +91,7 @@ prompts:
       Return plain text only.
   markdown_summary:
     skills:
+      - evidence-analysis
       - markdown-mermaid
     # Used by the DMS "Summarize" drive action. The DMS saves the reply as a
     # normal Markdown document under summaries/YYYY-MM-DD/.
