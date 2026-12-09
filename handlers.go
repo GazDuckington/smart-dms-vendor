@@ -619,16 +619,158 @@ func (a *app) tenantLegacyBalanceMicro(id uint) int64 {
 // ---------------------------------------------------------------------------
 
 type chatRequest struct {
-	Model    string          `json:"model"`
-	Messages []chatMessage   `json:"messages"`
-	Stream   bool            `json:"stream"`
-	Task     string          `json:"task"`
-	Temp     json.RawMessage `json:"temperature"`
+	Model      string          `json:"model"`
+	Messages   []chatMessage   `json:"messages"`
+	Stream     bool            `json:"stream"`
+	Task       string          `json:"task"`
+	Temp       json.RawMessage `json:"temperature"`
+	Tools      json.RawMessage `json:"tools,omitempty"`
+	ToolChoice json.RawMessage `json:"tool_choice,omitempty"`
 }
 
 type chatMessage struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
+	Role       string          `json:"role"`
+	Content    string          `json:"content,omitempty"`
+	ToolCalls  json.RawMessage `json:"tool_calls,omitempty"`
+	ToolCallID string          `json:"tool_call_id,omitempty"`
+	Name       string          `json:"name,omitempty"`
+}
+
+// forwardToolChat handles tool-calling chat requests by passing tool schemas
+// and tool-result messages through to the upstream provider. This keeps the
+// gateway data-blind (it never executes tools) while still authenticating,
+// reserving/metering tokens, and using the vendor's model/provider config.
+// MVP: non-streaming only; OpenAI-compatible providers.
+func (a *app) forwardToolChat(w http.ResponseWriter, r *http.Request, t *Tenant, m *ModelConfig, in chatRequest) {
+	if in.Stream {
+		writeErr(w, http.StatusBadRequest, "streaming is not supported for tool-calling requests")
+		return
+	}
+	if m.Provider != "openai" {
+		writeErr(w, http.StatusBadRequest, "tool calling is currently supported for openai-compatible providers only")
+		return
+	}
+	msgs := make([]map[string]any, 0, len(in.Messages))
+	for _, m0 := range in.Messages {
+		msg := map[string]any{"role": m0.Role}
+		if m0.Content != "" || len(m0.ToolCalls) == 0 {
+			msg["content"] = m0.Content
+		}
+		if len(m0.ToolCalls) > 0 {
+			var tc any
+			if err := json.Unmarshal(m0.ToolCalls, &tc); err == nil {
+				msg["tool_calls"] = tc
+			}
+		}
+		if m0.ToolCallID != "" {
+			msg["tool_call_id"] = m0.ToolCallID
+		}
+		if m0.Name != "" {
+			msg["name"] = m0.Name
+		}
+		msgs = append(msgs, msg)
+	}
+	body := map[string]any{"model": m.ID, "messages": msgs, "stream": false}
+	if len(in.Tools) > 0 {
+		var tools any
+		if err := json.Unmarshal(in.Tools, &tools); err == nil {
+			body["tools"] = tools
+		}
+	}
+	if len(in.ToolChoice) > 0 {
+		var tc any
+		if err := json.Unmarshal(in.ToolChoice, &tc); err == nil {
+			body["tool_choice"] = tc
+		}
+	}
+	reserved := a.cfg.outputReserveTokens(a.cfg.Prompts[in.Task])
+	resID, err := a.reserveSpend(t, m, estimateProviderMsgTokensForRaw(msgs), reserved)
+	if err != nil {
+		writeErr(w, http.StatusPaymentRequired, err.Error())
+		return
+	}
+	payload, _ := json.Marshal(body)
+	baseURL := a.cfg.providerBaseURL(m.Provider)
+	apiKey := a.cfg.providerAPIKey(m.Provider)
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, strings.TrimRight(baseURL, "/")+"/chat/completions", bytes.NewReader(payload))
+	if err != nil {
+		a.releaseSpend(resID)
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		a.releaseSpend(resID)
+		writeErr(w, http.StatusBadGateway, fmt.Errorf("provider unreachable: %w", err).Error())
+		return
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		a.releaseSpend(resID)
+		writeErr(w, http.StatusBadGateway, fmt.Sprintf("provider status %d: %s", resp.StatusCode, strings.TrimSpace(string(raw))))
+		return
+	}
+	var fr struct {
+		Choices []struct {
+			Message      json.RawMessage `json:"message"`
+			FinishReason string          `json:"finish_reason"`
+		} `json:"choices"`
+		Usage struct {
+			PromptTokens     int64 `json:"prompt_tokens"`
+			CompletionTokens int64 `json:"completion_tokens"`
+		} `json:"usage"`
+	}
+	if err := json.Unmarshal(raw, &fr); err != nil {
+		a.releaseSpend(resID)
+		writeErr(w, http.StatusBadGateway, "invalid provider response")
+		return
+	}
+	a.meter(t, m, "chat", fr.Usage.PromptTokens, fr.Usage.CompletionTokens, resID)
+	// Normalize to gateway response shape while preserving tool_calls.
+	msgOut := map[string]any{"role": "assistant", "content": ""}
+	if len(fr.Choices) > 0 && len(fr.Choices[0].Message) > 0 {
+		var mAny map[string]any
+		if err := json.Unmarshal(fr.Choices[0].Message, &mAny); err == nil {
+			msgOut = mAny
+		}
+	}
+	finish := "stop"
+	if len(fr.Choices) > 0 && fr.Choices[0].FinishReason != "" {
+		finish = fr.Choices[0].FinishReason
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"id":      "chatcmpl-gw",
+		"object":  "chat.completion",
+		"model":   m.ID,
+		"created": time.Now().Unix(),
+		"choices": []map[string]any{{"index": 0, "finish_reason": finish, "message": msgOut}},
+		"usage": map[string]any{
+			"prompt_tokens":     fr.Usage.PromptTokens,
+			"completion_tokens": fr.Usage.CompletionTokens,
+			"total_tokens":      fr.Usage.PromptTokens + fr.Usage.CompletionTokens,
+		},
+	})
+}
+
+func estimateProviderMsgTokensForRaw(msgs []map[string]any) int64 {
+	var total int64
+	for _, m := range msgs {
+		if c, ok := m["content"].(string); ok {
+			total += int64(len(c)/4 + 1)
+		}
+		// rough accounting for tool calls / structured content
+		b, _ := json.Marshal(m)
+		total += int64(len(b) / 8)
+	}
+	if total < 1 {
+		return 1
+	}
+	return total
 }
 
 func (a *app) handleChat(w http.ResponseWriter, r *http.Request) {
@@ -664,6 +806,12 @@ func (a *app) handleChat(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := a.checkAllotment(t, estimateMsgTokens(in.Messages)); err != nil {
 		writeErr(w, http.StatusTooManyRequests, err.Error())
+		return
+	}
+	// Tool-calling requests (agent loop): pass through tool schemas/messages to
+	// the provider. The gateway remains data-blind; DMS executes tools.
+	if len(in.Tools) > 0 {
+		a.forwardToolChat(w, r, t, m, in)
 		return
 	}
 	// Vendor-owned prompt template: injected as the most recent system message,
