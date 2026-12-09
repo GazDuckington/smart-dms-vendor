@@ -640,14 +640,14 @@ type chatMessage struct {
 // and tool-result messages through to the upstream provider. This keeps the
 // gateway data-blind (it never executes tools) while still authenticating,
 // reserving/metering tokens, and using the vendor's model/provider config.
-// MVP: non-streaming only; OpenAI-compatible providers.
+// MVP: non-streaming only; supports openai-compatible and ollama providers.
 func (a *app) forwardToolChat(w http.ResponseWriter, r *http.Request, t *Tenant, m *ModelConfig, in chatRequest) {
 	if in.Stream {
 		writeErr(w, http.StatusBadRequest, "streaming is not supported for tool-calling requests")
 		return
 	}
-	if m.Provider != "openai" {
-		writeErr(w, http.StatusBadRequest, "tool calling is currently supported for openai-compatible providers only")
+	if m.Provider != "openai" && m.Provider != "ollama" {
+		writeErr(w, http.StatusBadRequest, "tool calling is currently supported for openai-compatible and ollama providers only")
 		return
 	}
 	msgs := make([]map[string]any, 0, len(in.Messages))
@@ -692,67 +692,127 @@ func (a *app) forwardToolChat(w http.ResponseWriter, r *http.Request, t *Tenant,
 	payload, _ := json.Marshal(body)
 	baseURL := a.cfg.providerBaseURL(m.Provider)
 	apiKey := a.cfg.providerAPIKey(m.Provider)
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, strings.TrimRight(baseURL, "/")+"/chat/completions", bytes.NewReader(payload))
-	if err != nil {
-		a.releaseSpend(resID)
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if apiKey != "" {
-		req.Header.Set("Authorization", "Bearer "+apiKey)
-	}
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		a.releaseSpend(resID)
-		writeErr(w, http.StatusBadGateway, fmt.Errorf("provider unreachable: %w", err).Error())
-		return
-	}
-	defer resp.Body.Close()
-	raw, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusOK {
-		a.releaseSpend(resID)
-		writeErr(w, http.StatusBadGateway, fmt.Sprintf("provider status %d: %s", resp.StatusCode, strings.TrimSpace(string(raw))))
-		return
-	}
-	var fr struct {
-		Choices []struct {
-			Message      json.RawMessage `json:"message"`
-			FinishReason string          `json:"finish_reason"`
-		} `json:"choices"`
-		Usage struct {
-			PromptTokens     int64 `json:"prompt_tokens"`
-			CompletionTokens int64 `json:"completion_tokens"`
-		} `json:"usage"`
-	}
-	if err := json.Unmarshal(raw, &fr); err != nil {
-		a.releaseSpend(resID)
-		writeErr(w, http.StatusBadGateway, "invalid provider response")
-		return
-	}
-	a.meter(t, m, "chat", fr.Usage.PromptTokens, fr.Usage.CompletionTokens, resID)
-	// Normalize to gateway response shape while preserving tool_calls.
-	msgOut := map[string]any{"role": "assistant", "content": ""}
-	if len(fr.Choices) > 0 && len(fr.Choices[0].Message) > 0 {
-		var mAny map[string]any
-		if err := json.Unmarshal(fr.Choices[0].Message, &mAny); err == nil {
-			msgOut = mAny
+
+	var (
+		outMsg      map[string]any
+		finish      = "stop"
+		tin, tout   int64
+		status      int
+		rawResp     []byte
+		callErr     error
+	)
+
+	if m.Provider == "ollama" {
+		req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, strings.TrimRight(baseURL, "/")+"/api/chat", bytes.NewReader(payload))
+		if err != nil {
+			a.releaseSpend(resID)
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
 		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			a.releaseSpend(resID)
+			writeErr(w, http.StatusBadGateway, fmt.Errorf("ollama unreachable: %w", err).Error())
+			return
+		}
+		defer resp.Body.Close()
+		rawResp, _ = io.ReadAll(resp.Body)
+		status = resp.StatusCode
+		if status != http.StatusOK {
+			a.releaseSpend(resID)
+			writeErr(w, http.StatusBadGateway, fmt.Sprintf("ollama status %d: %s", status, strings.TrimSpace(string(rawResp))))
+			return
+		}
+		var fr struct {
+			Message struct {
+				Role      string          `json:"role"`
+				Content   string          `json:"content"`
+				ToolCalls json.RawMessage `json:"tool_calls,omitempty"`
+			} `json:"message"`
+			PromptEvalCount int64 `json:"prompt_eval_count"`
+			EvalCount       int64 `json:"eval_count"`
+			DoneReason      string `json:"done_reason"`
+		}
+		if err := json.Unmarshal(rawResp, &fr); err != nil {
+			a.releaseSpend(resID)
+			writeErr(w, http.StatusBadGateway, "invalid ollama response")
+			return
+		}
+		outMsg = map[string]any{"role": "assistant", "content": fr.Message.Content}
+		if len(fr.Message.ToolCalls) > 0 {
+			var tc any
+			if err := json.Unmarshal(fr.Message.ToolCalls, &tc); err == nil {
+				outMsg["tool_calls"] = tc
+				finish = "tool_calls"
+			}
+		}
+		tin, tout = fr.PromptEvalCount, fr.EvalCount
+		_ = callErr
+	} else {
+		req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, strings.TrimRight(baseURL, "/")+"/chat/completions", bytes.NewReader(payload))
+		if err != nil {
+			a.releaseSpend(resID)
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if apiKey != "" {
+			req.Header.Set("Authorization", "Bearer "+apiKey)
+		}
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			a.releaseSpend(resID)
+			writeErr(w, http.StatusBadGateway, fmt.Errorf("provider unreachable: %w", err).Error())
+			return
+		}
+		defer resp.Body.Close()
+		rawResp, _ = io.ReadAll(resp.Body)
+		status = resp.StatusCode
+		if status != http.StatusOK {
+			a.releaseSpend(resID)
+			writeErr(w, http.StatusBadGateway, fmt.Sprintf("provider status %d: %s", status, strings.TrimSpace(string(rawResp))))
+			return
+		}
+		var fr struct {
+			Choices []struct {
+				Message      json.RawMessage `json:"message"`
+				FinishReason string          `json:"finish_reason"`
+			} `json:"choices"`
+			Usage struct {
+				PromptTokens     int64 `json:"prompt_tokens"`
+				CompletionTokens int64 `json:"completion_tokens"`
+			} `json:"usage"`
+		}
+		if err := json.Unmarshal(rawResp, &fr); err != nil {
+			a.releaseSpend(resID)
+			writeErr(w, http.StatusBadGateway, "invalid provider response")
+			return
+		}
+		outMsg = map[string]any{"role": "assistant", "content": ""}
+		if len(fr.Choices) > 0 && len(fr.Choices[0].Message) > 0 {
+			var mAny map[string]any
+			if err := json.Unmarshal(fr.Choices[0].Message, &mAny); err == nil {
+				outMsg = mAny
+			}
+			if fr.Choices[0].FinishReason != "" {
+				finish = fr.Choices[0].FinishReason
+			}
+		}
+		tin, tout = fr.Usage.PromptTokens, fr.Usage.CompletionTokens
 	}
-	finish := "stop"
-	if len(fr.Choices) > 0 && fr.Choices[0].FinishReason != "" {
-		finish = fr.Choices[0].FinishReason
-	}
+
+	a.meter(t, m, "chat", tin, tout, resID)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"id":      "chatcmpl-gw",
 		"object":  "chat.completion",
 		"model":   m.ID,
 		"created": time.Now().Unix(),
-		"choices": []map[string]any{{"index": 0, "finish_reason": finish, "message": msgOut}},
+		"choices": []map[string]any{{"index": 0, "finish_reason": finish, "message": outMsg}},
 		"usage": map[string]any{
-			"prompt_tokens":     fr.Usage.PromptTokens,
-			"completion_tokens": fr.Usage.CompletionTokens,
-			"total_tokens":      fr.Usage.PromptTokens + fr.Usage.CompletionTokens,
+			"prompt_tokens":     tin,
+			"completion_tokens": tout,
+			"total_tokens":      tin + tout,
 		},
 	})
 }
@@ -763,7 +823,6 @@ func estimateProviderMsgTokensForRaw(msgs []map[string]any) int64 {
 		if c, ok := m["content"].(string); ok {
 			total += int64(len(c)/4 + 1)
 		}
-		// rough accounting for tool calls / structured content
 		b, _ := json.Marshal(m)
 		total += int64(len(b) / 8)
 	}
