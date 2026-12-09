@@ -650,7 +650,21 @@ func (a *app) forwardToolChat(w http.ResponseWriter, r *http.Request, t *Tenant,
 		writeErr(w, http.StatusBadRequest, "tool calling is currently supported for openai-compatible and ollama providers only")
 		return
 	}
-	msgs := make([]map[string]any, 0, len(in.Messages))
+	msgs := make([]map[string]any, 0, len(in.Messages)+1)
+	// Preserve vendor task prompt (language/grounding rules) for tool-calling too.
+	prompt := ""
+	if in.Task != "" && in.Task != "editor_chat" {
+		tpl := a.cfg.Prompts[in.Task]
+		var perr error
+		prompt, perr = composeSystemPrompt(tpl)
+		if perr != nil {
+			writeErr(w, http.StatusInternalServerError, perr.Error())
+			return
+		}
+	}
+	if prompt != "" {
+		msgs = append(msgs, map[string]any{"role": "system", "content": prompt})
+	}
 	for _, m0 := range in.Messages {
 		msg := map[string]any{"role": m0.Role}
 		if m0.Content != "" || len(m0.ToolCalls) == 0 {
