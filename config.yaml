@@ -60,6 +60,8 @@ models:
 
 prompts:
   rag_chat:
+    model: qwen2.5:7b
+    temperature: 0.2
     skills:
       - evidence-analysis
       - markdown-mermaid
