@@ -34,7 +34,7 @@ fi
 # Fall back to the historical defaults if the gateway config is missing or has
 # no ollama-provider models (so the stack still boots for a fresh checkout).
 if [ -z "$MODELS" ]; then
-	MODELS="qwen2.5:7b nomic-embed-text:latest"
+	MODELS="qwen3:4b-instruct nomic-embed-text:latest qwen3-vl:2b-instruct"
 fi
 
 for m in $MODELS; do

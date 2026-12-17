@@ -25,17 +25,21 @@ providers:
     # (compose default http://ollama:11434, the project's own container); the
     # value here is the native `make dev` default (host loopback).
     base_url: http://localhost:11434
+    # Pin llama.cpp threads. Ollama's auto-detect sees only 2 threads on this
+    # hybrid Intel CPU, which halves prompt-processing throughput on long RAG
+    # prompts. num_thread is sent per request; OLLAMA_NUM_THREADS is ignored.
+    # 0 = auto. Set to the host's performance-core count.
+    num_threads: 4
   openai:
     base_url: https://api.openai.com/v1
     api_key_env: OPENAI_API_KEY
 
 models:
-  - id: qwen2.5:3b
-    kind: chat
-    provider: ollama
-    price_per_1m_input_micro: 0
-    price_per_1m_output_micro: 0
-  - id: qwen2.5:7b
+  # Qwen3 "instruct" (2507) tags are the non-thinking variants, so they answer
+  # directly without the latency/token cost of Qwen3's default reasoning mode.
+  # This single model serves both the fast default and the pinned structured
+  # tasks (rag_chat, office_edit) on CPU-only hosts.
+  - id: qwen3:4b-instruct
     kind: chat
     provider: ollama
     price_per_1m_input_micro: 0
@@ -46,7 +50,7 @@ models:
     price_per_1m_input_micro: 0
   # Local vision model used by the anydoc sidecar to caption diagrams during
   # ingestion. Kind "vision" keeps it out of the DMS chat-model picker.
-  - id: qwen2.5vl:3b
+  - id: qwen3-vl:2b-instruct
     kind: vision
     provider: ollama
     price_per_1m_input_micro: 0
@@ -60,8 +64,16 @@ models:
 
 prompts:
   rag_chat:
-    model: qwen2.5:7b
+    model: qwen3:4b-instruct
     temperature: 0.2
+    # Qwen3 supports large context, but Ollama defaults to 4096 unless num_ctx
+    # is set. RAG prompts (retrieved chunks + history) routinely exceed that.
+    # 12k leaves room for a ~5-8k prompt plus generation within the window.
+    num_ctx: 12288
+    # CPU-only generation runs at ~12 tokens/s, so an unbounded 4096-token
+    # answer can take longer than the DMS request timeout. 2048 keeps agent
+    # calls inside the budget while still allowing a long Markdown answer.
+    num_predict: 2048
     skills:
       - evidence-analysis
       - markdown-mermaid
@@ -85,6 +97,7 @@ prompts:
       Follow the configured Markdown and Mermaid skill when formatting visual
       answers. Do not invent missing data or citations.
   document_summary:
+    num_ctx: 8192
     system: |
       You are a document summarizer. Produce a clear, structured summary of the
       document text provided by the user. Write in Bahasa Indonesia by default,
@@ -97,6 +110,7 @@ prompts:
       - markdown-mermaid
     # Used by the DMS "Summarize" drive action. The DMS saves the reply as a
     # normal Markdown document under summaries/YYYY-MM-DD/.
+    num_ctx: 8192
     system: |
       You write clear, useful Markdown summaries of business documents for a
       document-management system. Write in Bahasa Indonesia by default, even
@@ -136,9 +150,9 @@ prompts:
   office_edit:
     # Used by dashboard-chat editing of Office documents. The DMS applies the
     # returned commands through officecli, then saves the updated file.
-    # Structured output matters more than latency here: pin the stronger local
+    # Structured output matters more than latency here: pin the structured
     # model, force JSON mode and use greedy decoding.
-    model: qwen2.5:7b
+    model: qwen3:4b-instruct
     format: json
     temperature: 0
     num_ctx: 8192
@@ -216,6 +230,7 @@ prompts:
     # Used by the DMS dashboard chat's "<mascot> create" command: the model
     # picks a file type and emits STRICT JSON the DMS turns into a real
     # document. The JSON contract mirrors what the DMS renderer can build.
+    num_ctx: 8192
     system: |
       You create new office documents for the user. Decide the best file type
       from these (they match what the document manager can create):
@@ -259,6 +274,7 @@ prompts:
     # when the user's latest message contains "<mascot> edit to" does the
     # gateway forward the DS AI plugin's function-calling prompt (which enforces
     # the exact [functionCalling (name)]: params format the editor executes).
+    num_ctx: 8192
     system: |
       You are a helpful AI assistant inside an office document editor.
 

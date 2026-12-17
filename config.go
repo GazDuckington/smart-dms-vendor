@@ -13,6 +13,10 @@ import (
 type ProviderConfig struct {
 	BaseURL   string `yaml:"base_url"`
 	APIKeyEnv string `yaml:"api_key_env"` // env var holding the provider key
+	// NumThreads pins CPU threads for local Ollama compute (llama.cpp
+	// num_thread). 0 lets Ollama auto-detect. Auto-detect undercounts hybrid
+	// CPUs, so long RAG prompts can take 2x longer than necessary.
+	NumThreads int `yaml:"num_threads"`
 }
 
 // ModelConfig is one billable model. Kind is "chat" or "embed". Prices are
@@ -159,6 +163,17 @@ func (c *Config) providerBaseURL(provider string) string {
 		return v
 	}
 	return p.BaseURL
+}
+
+// providerNumThreads returns the configured llama.cpp thread count for a
+// provider, or 0 to leave the provider default. Only local Ollama honours
+// num_thread; cloud providers ignore it.
+func (c *Config) providerNumThreads(provider string) int {
+	p, ok := c.Providers[provider]
+	if !ok {
+		return 0
+	}
+	return p.NumThreads
 }
 
 func (c *Config) model(id string) *ModelConfig {

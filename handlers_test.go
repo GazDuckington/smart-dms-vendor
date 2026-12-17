@@ -784,6 +784,69 @@ func TestOfficeEditTaskPinsModelAndJSONMode(t *testing.T) {
 	}
 }
 
+func TestToolChatAppliesTaskContextWindow(t *testing.T) {
+	var got map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/chat" {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewDecoder(r.Body).Decode(&got)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"message": map[string]any{
+				"role":    "assistant",
+				"content": "",
+				"tool_calls": []any{map[string]any{
+					"function": map[string]any{"name": "search", "arguments": map[string]any{"q": "x"}},
+				}},
+			},
+			"prompt_eval_count": 5002,
+			"eval_count":        7,
+			"done_reason":       "stop",
+		})
+	}))
+	t.Cleanup(srv.Close)
+
+	a, tenant := testApp(t, []ModelConfig{
+		{ID: "qwen3:4b-instruct", Kind: "chat", Provider: "ollama"},
+	})
+	a.cfg.Providers["ollama"] = ProviderConfig{BaseURL: srv.URL, NumThreads: 4}
+	temp := 0.2
+	a.cfg.Prompts["rag_chat"] = PromptTemplate{
+		System:      "You are Smart DMS.",
+		Temperature: &temp,
+		NumCtx:      12288,
+		NumPredict:  2048,
+	}
+	w := doJSON(t, a.routes(), "POST", "/v1/chat/completions", tenant.Key, map[string]any{
+		"model": "qwen3:4b-instruct", "task": "rag_chat",
+		"messages": []map[string]string{{"role": "user", "content": "find it"}},
+		"tools": []map[string]any{{
+			"type":     "function",
+			"function": map[string]any{"name": "search", "description": "search", "parameters": map[string]any{"type": "object"}},
+		}},
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d body=%s", w.Code, w.Body.String())
+	}
+	if _, ok := got["tools"]; !ok {
+		t.Fatalf("tools not forwarded: %v", got)
+	}
+	opts, _ := got["options"].(map[string]any)
+	if ctx, _ := opts["num_ctx"].(float64); ctx != 12288 {
+		t.Fatalf("num_ctx = %v, want the task's 12288 (body=%v)", opts["num_ctx"], got)
+	}
+	if np, _ := opts["num_predict"].(float64); np != 2048 {
+		t.Fatalf("num_predict = %v, want 2048", opts["num_predict"])
+	}
+	if tempOut, _ := opts["temperature"].(float64); tempOut != 0.2 {
+		t.Fatalf("temperature = %v, want 0.2", opts["temperature"])
+	}
+	if nt, _ := opts["num_thread"].(float64); nt != 4 {
+		t.Fatalf("num_thread = %v, want the provider's configured 4 (body=%v)", opts["num_thread"], got)
+	}
+}
+
 func TestEmbedMetersInput(t *testing.T) {
 	srv := fakeOpenAI(t)
 	a, tenant := testApp(t, []ModelConfig{

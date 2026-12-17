@@ -19,7 +19,12 @@ type ChatOptions struct {
 	Temperature *float64
 	NumCtx      int
 	NumPredict  int
-	Format      string
+	// NumThread pins llama.cpp CPU threads for Ollama. Ollama auto-detects only
+	// the performance-core count wrong on hybrid CPUs (2 of 8 here), which
+	// throttles prompt processing on large contexts. OLLAMA_NUM_THREADS is not
+	// honoured per request, so the thread count must be sent as an option.
+	NumThread int
+	Format    string
 }
 
 // provider routes a model call to a backend the vendor controls. Every backend
@@ -60,6 +65,9 @@ func (ollamaProvider) Chat(ctx context.Context, baseURL, _, model string, messag
 	}
 	if opts.NumPredict > 0 {
 		options["num_predict"] = opts.NumPredict
+	}
+	if opts.NumThread > 0 {
+		options["num_thread"] = opts.NumThread
 	}
 	if len(options) > 0 {
 		body["options"] = options

@@ -31,7 +31,7 @@ export function figureOptions(overrides = {}) {
     minPixels: envNumber('MIN_FIGURE_PIXELS', 96),
     minBytes: envNumber('MIN_FIGURE_BYTES', 4096),
     ocrLanguages: process.env.OCR_LANGUAGES || 'eng+ind',
-    visionModel: process.env.VISION_MODEL || 'qwen2.5vl:3b',
+    visionModel: process.env.VISION_MODEL || 'qwen3-vl:2b-instruct',
     ollamaURL: process.env.OLLAMA_BASE_URL || 'http://ollama:11434',
     ocrTimeoutMs: envNumber('OCR_TIMEOUT_MS', 15000),
     visionTimeoutMs: envNumber('VISION_TIMEOUT_MS', 20000),

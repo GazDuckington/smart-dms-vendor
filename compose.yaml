@@ -118,6 +118,9 @@ services:
       # failures. GPU hosts can raise both values in .env.
       - OLLAMA_NUM_PARALLEL=${OLLAMA_NUM_PARALLEL:-1}
       - OLLAMA_MAX_LOADED_MODELS=${OLLAMA_MAX_LOADED_MODELS:-1}
+      # CPU thread count is NOT configured here: Ollama ignores
+      # OLLAMA_NUM_THREADS per request on this build. The gateway pins
+      # providers.ollama.num_threads in config.yaml instead.
     healthcheck:
       test: ["CMD-SHELL", "ollama list | grep -q ."]
       interval: 10s
@@ -151,7 +154,7 @@ services:
       # Figure captions are produced in-sidecar so the gateway conversion API
       # stays text-only. Reuse the gateway's Ollama runtime for vision.
       - OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-http://ollama:11434}
-      - VISION_MODEL=${VISION_MODEL:-qwen2.5vl:3b}
+      - VISION_MODEL=${VISION_MODEL:-qwen3-vl:2b-instruct}
       # A cold CPU model load can take well over the old 20s default; without
       # this the first diagram-only gets OCR and no visual description.
       - VISION_TIMEOUT_MS=${VISION_TIMEOUT_MS:-90000}

@@ -651,10 +651,15 @@ func (a *app) forwardToolChat(w http.ResponseWriter, r *http.Request, t *Tenant,
 		return
 	}
 	msgs := make([]map[string]any, 0, len(in.Messages)+1)
+	// Tool calls are forwarded verbatim apart from the vendor prompt, so the
+	// task template must still supply provider options. Without this the
+	// request never sets num_ctx and Ollama falls back to its 4096-token
+	// default, rejecting larger agent/RAG prompts outright.
+	tpl := a.cfg.Prompts[in.Task]
+	reserved := a.cfg.outputReserveTokens(tpl)
 	// Preserve vendor task prompt (language/grounding rules) for tool-calling too.
 	prompt := ""
 	if in.Task != "" && in.Task != "editor_chat" {
-		tpl := a.cfg.Prompts[in.Task]
 		var perr error
 		prompt, perr = composeSystemPrompt(tpl)
 		if perr != nil {
@@ -697,7 +702,7 @@ func (a *app) forwardToolChat(w http.ResponseWriter, r *http.Request, t *Tenant,
 			body["tool_choice"] = tc
 		}
 	}
-	reserved := a.cfg.outputReserveTokens(a.cfg.Prompts[in.Task])
+	applyChatOptions(body, m.Provider, tpl, reserved, a.cfg.providerNumThreads(m.Provider))
 	resID, err := a.reserveSpend(t, m, estimateProviderMsgTokensForRaw(msgs), reserved)
 	if err != nil {
 		writeErr(w, http.StatusPaymentRequired, err.Error())
@@ -829,6 +834,49 @@ func (a *app) forwardToolChat(w http.ResponseWriter, r *http.Request, t *Tenant,
 			"total_tokens":      tin + tout,
 		},
 	})
+}
+
+// defaultToolNumCtx is the context window used for a tool-calling request whose
+// task has no num_ctx. It matches the smallest explicit chat task so agent
+// prompts are not silently truncated to Ollama's 4096-token default.
+const defaultToolNumCtx = 8192
+
+// applyChatOptions copies a task template's provider options onto a raw chat
+// body. handleChat builds typed ChatOptions, but forwardToolChat constructs its
+// own body (it forwards OpenAI tool schemas and tool-result messages verbatim),
+// so it must apply the same options explicitly.
+func applyChatOptions(body map[string]any, provider string, tpl PromptTemplate, reserved int64, numThread int) {
+	if provider == "ollama" {
+		options := map[string]any{}
+		if tpl.Temperature != nil {
+			options["temperature"] = *tpl.Temperature
+		}
+		if tpl.NumCtx > 0 {
+			options["num_ctx"] = tpl.NumCtx
+		} else {
+			options["num_ctx"] = defaultToolNumCtx
+		}
+		if reserved > 0 {
+			options["num_predict"] = int(reserved)
+		}
+		if numThread > 0 {
+			options["num_thread"] = numThread
+		}
+		body["options"] = options
+		if tpl.Format != "" {
+			body["format"] = tpl.Format
+		}
+		return
+	}
+	if tpl.Temperature != nil {
+		body["temperature"] = *tpl.Temperature
+	}
+	if reserved > 0 {
+		body["max_tokens"] = int(reserved)
+	}
+	if tpl.Format == "json" {
+		body["response_format"] = map[string]any{"type": "json_object"}
+	}
 }
 
 func estimateProviderMsgTokensForRaw(msgs []map[string]any) int64 {
@@ -966,6 +1014,7 @@ func (a *app) handleChat(w http.ResponseWriter, r *http.Request) {
 		Temperature: tpl.Temperature,
 		NumCtx:      tpl.NumCtx,
 		NumPredict:  int(reserved),
+		NumThread:   a.cfg.providerNumThreads(m.Provider),
 		Format:      tpl.Format,
 	}
 
