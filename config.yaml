@@ -35,11 +35,11 @@ providers:
     api_key_env: OPENAI_API_KEY
 
 models:
-  # Qwen3 "instruct" (2507) tags are the non-thinking variants, so they answer
-  # directly without the latency/token cost of Qwen3's default reasoning mode.
+  # qwen3.5 27B (dense) — strong instruction/JSON quality for RAG + office
+  # edits; fits an RTX 5090 (32 GB) alongside embed + vision models.
   # This single model serves both the fast default and the pinned structured
-  # tasks (rag_chat, office_edit) on CPU-only hosts.
-  - id: qwen3:4b-instruct
+  # tasks (rag_chat, office_edit).
+  - id: qwen3.5:27b
     kind: chat
     provider: ollama
     price_per_1m_input_micro: 0
@@ -64,7 +64,7 @@ models:
 
 prompts:
   rag_chat:
-    model: qwen3:4b-instruct
+    model: qwen3.5:27b
     temperature: 0.2
     # Qwen3 supports large context, but Ollama defaults to 4096 unless num_ctx
     # is set. RAG prompts (retrieved chunks + history) routinely exceed that.
@@ -152,7 +152,7 @@ prompts:
     # returned commands through officecli, then saves the updated file.
     # Structured output matters more than latency here: pin the structured
     # model, force JSON mode and use greedy decoding.
-    model: qwen3:4b-instruct
+    model: qwen3.5:27b
     format: json
     temperature: 0
     num_ctx: 8192
